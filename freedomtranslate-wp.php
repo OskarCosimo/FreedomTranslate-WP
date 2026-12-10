@@ -2,7 +2,7 @@
 /*
 Plugin Name: FreedomTranslate WP
 Description: Translate with AI or remote URL with API + custom database cache, role-based credits system, and static strings manager.
-Version: 2.4.2
+Version: 2.4.3
 Author: thefreedom
 Text Domain: freedomtranslate-wp
 Requires at least: 5.8
@@ -524,66 +524,98 @@ function freedomtranslate_register_link_filters() {
 }
 add_action('template_redirect', 'freedomtranslate_register_link_filters', 20);
 
-// 2. INTERNAL URL REWRITE
-add_action('plugins_loaded', 'freedomtranslate_internal_url_rewrite', -999);
+// 2. NATIVE WORDPRESS REWRITE RULES FOR LANGUAGE PREFIXES
+add_filter('query_vars', function($vars) {
+    $vars[] = 'ft_lang';
+    return $vars;
+});
 
-function freedomtranslate_internal_url_rewrite() {
-    if (is_admin() || empty($_SERVER['REQUEST_URI'])) {
-        return;
-    }
+add_filter('rewrite_rules_array', 'freedomtranslate_add_language_rewrite_rules', 999);
+
+function freedomtranslate_add_language_rewrite_rules($rules) {
     if (get_option(FREEDOMTRANSLATE_SEO_PERMALINKS_OPTION, '0') !== '1') {
-        return;
+        return $rules;
     }
 
-    $request_uri = preg_replace('/[\x00-\x1F\x7F]/', '', wp_unslash($_SERVER['REQUEST_URI']));
-
-    if (!defined('FT_ORIGINAL_URI')) {
-        define('FT_ORIGINAL_URI', $request_uri);
+    $enabled_langs = get_option(FREEDOMTRANSLATE_LANGUAGES_OPTION, []);
+    if (!is_array($enabled_langs) || empty($enabled_langs)) {
+        return $rules;
     }
 
-    $parsed_url = wp_parse_url($request_uri);
-    $path       = isset($parsed_url['path']) ? $parsed_url['path'] : '';
-
-    $site_path = wp_parse_url(home_url(), PHP_URL_PATH);
-    $site_path = $site_path ? rtrim($site_path, '/') : '';
-
-    $relative_path = $path;
-    if ($site_path && strpos($path, $site_path) === 0) {
-        $relative_path = substr($path, strlen($site_path));
+    $valid_langs = [];
+    foreach ($enabled_langs as $code) {
+        $code = strtolower(trim((string) $code));
+        if (preg_match('/^[a-z]{2}$/', $code)) {
+            $valid_langs[] = preg_quote($code, '/');
+        }
     }
 
-    $pattern = '#^/([a-z]{2})(?:/|$)#i';
+    if (empty($valid_langs)) {
+        return $rules;
+    }
 
-    if (preg_match($pattern, $relative_path, $matches)) {
-        $lang_code     = strtolower($matches[1]);
-        $enabled_langs = get_option(FREEDOMTRANSLATE_LANGUAGES_OPTION, []);
+    $lang_pattern = '(' . implode('|', $valid_langs) . ')';
+    $lang_rules   = [];
 
-        if (is_array($enabled_langs) && in_array($lang_code, $enabled_langs, true)) {
+    // Language homepage rule (e.g. /it/ -> index.php?ft_lang=it)
+    $lang_rules[$lang_pattern . '/?$'] = 'index.php?ft_lang=$matches[1]';
+
+    foreach ($rules as $regex => $query) {
+        if (!is_string($query) || strpos($query, 'index.php') !== 0) {
+            continue;
+        }
+
+        $clean_regex = ltrim($regex, '^');
+        if ($clean_regex === '' || $clean_regex === '$') {
+            continue;
+        }
+
+        // Skip system/API endpoints that should never have a language prefix
+        if (preg_match('/^(?:robots\\\.txt|favicon\\\.ico|wp-json|wp-sitemap|sitemap|\.well-known)/i', $clean_regex)) {
+            continue;
+        }
+
+        // Shift capture group indices by +1 because $matches[1] is now the language code
+        $shifted_query = preg_replace_callback('/\$matches\[(\d+)\]/', function($m) {
+            return '$matches[' . ((int) $m[1] + 1) . ']';
+        }, $query);
+
+        $separator = (strpos($shifted_query, '?') !== false) ? '&' : '?';
+        $lang_rules[$lang_pattern . '/' . $clean_regex] = $shifted_query . $separator . 'ft_lang=$matches[1]';
+    }
+
+    return $lang_rules + $rules;
+}
+
+add_filter('request', 'freedomtranslate_parse_pretty_lang_request', 1);
+
+function freedomtranslate_parse_pretty_lang_request($query_vars) {
+    if (is_admin() || get_option(FREEDOMTRANSLATE_SEO_PERMALINKS_OPTION, '0') !== '1') {
+        return $query_vars;
+    }
+
+    if (!empty($query_vars['ft_lang'])) {
+        $lang_code = strtolower(sanitize_text_field((string) $query_vars['ft_lang']));
+        if (freedomtranslate_is_language_enabled($lang_code)) {
             if (!defined('FT_IS_PRETTY_URL')) {
                 define('FT_IS_PRETTY_URL', $lang_code);
             }
-
             $GLOBALS['freedomtranslate_pretty_lang'] = $lang_code;
-
-            $remaining_path    = substr($relative_path, strlen('/' . $lang_code));
-            $new_relative_path = '/' . ltrim($remaining_path, '/');
-            $new_path          = $site_path . $new_relative_path;
-
-            $new_uri = $new_path;
-            if (isset($parsed_url['query'])) {
-                $new_uri .= '?' . $parsed_url['query'];
-            }
-
-            $_SERVER['REQUEST_URI'] = $new_uri;
-
-            if (isset($_SERVER['PATH_INFO']))      $_SERVER['PATH_INFO']      = $new_path;
-            if (isset($_SERVER['ORIG_PATH_INFO'])) $_SERVER['ORIG_PATH_INFO'] = $new_path;
-            if (isset($_SERVER['REDIRECT_URL']))   $_SERVER['REDIRECT_URL']   = $new_path;
-            if (isset($_SERVER['SCRIPT_URL']))     $_SERVER['SCRIPT_URL']     = $new_path;
-            if (isset($_SERVER['UNENCODED_URL']))  $_SERVER['UNENCODED_URL']  = $new_uri;
         }
+        // Remove ft_lang so static front page (page_on_front) and WP_Query work cleanly
+        unset($query_vars['ft_lang']);
     }
+
+    return $query_vars;
 }
+
+// One-time automatic flush of rewrite rules after updating to native rules
+add_action('admin_init', function() {
+    if (get_option('freedomtranslate_rewrite_rules_ver') !== '1') {
+        flush_rewrite_rules(false);
+        update_option('freedomtranslate_rewrite_rules_ver', '1');
+    }
+});
 
 // 3. HANDLE CANONICAL REDIRECTS SAFELY ON TRANSLATED URLS
 add_filter('redirect_canonical', function($redirect_url, $requested_url) {
@@ -600,7 +632,8 @@ add_filter('redirect_canonical', function($redirect_url, $requested_url) {
     $target_uri        = (isset($parsed_target['path']) ? $parsed_target['path'] : '/')
         . (isset($parsed_target['query']) ? '?' . $parsed_target['query'] : '');
 
-    if (defined('FT_ORIGINAL_URI') && $target_uri === FT_ORIGINAL_URI) {
+    $current_uri = isset($_SERVER['REQUEST_URI']) ? preg_replace('/[\x00-\x1F\x7F]/', '', wp_unslash($_SERVER['REQUEST_URI'])) : '';
+    if ($current_uri !== '' && $target_uri === $current_uri) {
         return false;
     }
 
@@ -653,7 +686,7 @@ function freedomtranslate_seo_language_redirect() {
     }
     $site_path = isset($home_parsed['path']) ? rtrim($home_parsed['path'], '/') : '';
 
-    $actual_uri = defined('FT_ORIGINAL_URI') ? FT_ORIGINAL_URI : $req_uri_raw;
+    $actual_uri = $req_uri_raw;
 
     $has_explicit_query = false;
     $explicit_lang      = '';
@@ -669,8 +702,9 @@ function freedomtranslate_seo_language_redirect() {
     }
 
     if ($has_explicit_query) {
-        if (defined('FT_IS_PRETTY_URL') && FT_IS_PRETTY_URL === $explicit_lang) {
-            return;
+        // Prevent page cache plugins and proxies from caching explicit switch redirects
+        if (!defined('DONOTCACHEPAGE')) {
+            define('DONOTCACHEPAGE', true);
         }
 
         $clean_uri = remove_query_arg('freedomtranslate_lang', $actual_uri);
@@ -695,6 +729,14 @@ function freedomtranslate_seo_language_redirect() {
 
     if (defined('FT_IS_PRETTY_URL')) {
         return;
+    }
+
+    // Prevent page caching of the root/unprefixed URL when auto language detection or cookie redirect is active
+    if (!defined('DONOTCACHEPAGE')) {
+        define('DONOTCACHEPAGE', true);
+    }
+    if (!headers_sent()) {
+        header('Vary: Accept-Language, Cookie', false);
     }
 
     $target_lang = freedomtranslate_get_user_lang();
@@ -3208,6 +3250,9 @@ update_option(FREEDOMTRANSLATE_OPENAI_DISABLE_THINK_OPTION, $openai_disable_thin
         $seo_permalinks = isset($_POST['freedomtranslate_seo_permalinks']) ? '1' : '0';
         update_option(FREEDOMTRANSLATE_SEO_PERMALINKS_OPTION, $seo_permalinks);
 
+        // Flush WordPress rewrite rules so newly enabled/disabled languages and SEO mode apply immediately
+        flush_rewrite_rules(false);
+
         echo '<div class="notice notice-success"><p>' . esc_html__('Enabled languages, author permissions, and permalink settings saved.', 'freedomtranslate-wp') . '</p></div>';
     }
 
@@ -3702,9 +3747,11 @@ update_option(FREEDOMTRANSLATE_OPENAI_DISABLE_THINK_OPTION, $openai_disable_thin
                                 <input type="checkbox" name="freedomtranslate_seo_permalinks" value="1" <?php checked(get_option(FREEDOMTRANSLATE_SEO_PERMALINKS_OPTION, '0'), '1'); ?>>
                                 <strong><?php esc_html_e('Enable SEO-Friendly Subdirectory Structure', 'freedomtranslate-wp'); ?></strong> (e.g., <code>example.com/it/my-post/</code>)
                             </label>
-                            <p class="description" style="margin-top: 5px;">
-                                <?php esc_html_e('If disabled, the plugin will default to standard queries (?freedomtranslate_lang=it).', 'freedomtranslate-wp'); ?>
-                            </p>
+                            <?php if (empty(get_option('permalink_structure'))): ?>
+                                <p class="description" style="color: #d63638; font-weight: bold; margin-top: 5px;">
+                                    <?php esc_html_e('Warning: WordPress Permalinks are currently set to "Plain". Please select a pretty permalink structure (e.g., "Post name") in Settings -> Permalinks for SEO language URLs to work.', 'freedomtranslate-wp'); ?>
+                                </p>
+                            <?php endif; ?>
                         </td>
                     </tr>
                 </table>
@@ -4372,21 +4419,25 @@ document.addEventListener("DOMContentLoaded", function() {
     <?php
 }
 
-// FT COOKIE HANDLER
+// FT COOKIE HANDLER (Cache-safe: HTTP Set-Cookie only on explicit query switch; client-side sync on pretty URLs)
 add_action('init', function() {
-    $lang = '';
-    if (!empty($GLOBALS['freedomtranslate_pretty_lang'])) {
-        $lang = $GLOBALS['freedomtranslate_pretty_lang'];
-    } elseif (isset($_GET['freedomtranslate_lang']) && is_scalar($_GET['freedomtranslate_lang'])) {
+    if (isset($_GET['freedomtranslate_lang']) && is_scalar($_GET['freedomtranslate_lang'])) {
         $lang = sanitize_text_field(wp_unslash($_GET['freedomtranslate_lang']));
-    }
-
-    if (!empty($lang) && freedomtranslate_is_language_enabled($lang)) {
-        $domain = defined('COOKIE_DOMAIN') ? COOKIE_DOMAIN : '';
-        setcookie('freedomtranslate_lang', $lang, time() + (DAY_IN_SECONDS * 30), '/', $domain, is_ssl(), false);
-        $_COOKIE['freedomtranslate_lang'] = $lang;
+        if (!empty($lang) && freedomtranslate_is_language_enabled($lang)) {
+            $domain = defined('COOKIE_DOMAIN') ? COOKIE_DOMAIN : '';
+            setcookie('freedomtranslate_lang', $lang, time() + (DAY_IN_SECONDS * 30), '/', $domain, is_ssl(), false);
+            $_COOKIE['freedomtranslate_lang'] = $lang;
+        }
     }
 });
+
+add_action('wp_footer', function() {
+    if (defined('FT_IS_PRETTY_URL')) {
+        $domain_js = defined('COOKIE_DOMAIN') && COOKIE_DOMAIN !== '' ? '; domain=' . esc_js(COOKIE_DOMAIN) : '';
+        $secure_js = is_ssl() ? '; Secure' : '';
+        echo '<script>document.cookie="freedomtranslate_lang=' . esc_js(FT_IS_PRETTY_URL) . '; path=/; max-age=' . (int) (DAY_IN_SECONDS * 30) . $domain_js . $secure_js . '; SameSite=Lax";</script>';
+    }
+}, 99);
 
 // Safe Cron Repair on Admin Init to sanitize corrupted cron structures
 add_action('admin_init', function() {
@@ -4597,10 +4648,13 @@ register_activation_hook(__FILE__, function() {
     if (!wp_next_scheduled('freedomtranslate_auto_purge')) {
         wp_schedule_event(time(), 'daily', 'freedomtranslate_auto_purge');
     }
+    flush_rewrite_rules(false);
 });
 register_deactivation_hook(__FILE__, function() {
     wp_clear_scheduled_hook('freedomtranslate_auto_purge');
     wp_clear_scheduled_hook('freedomtranslate_queue_watchdog');
+    remove_filter('rewrite_rules_array', 'freedomtranslate_add_language_rewrite_rules', 999);
+    flush_rewrite_rules(false);
 });
 add_action('freedomtranslate_auto_purge', function() {
     global $wpdb;
