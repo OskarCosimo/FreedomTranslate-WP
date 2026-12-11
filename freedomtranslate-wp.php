@@ -2,7 +2,7 @@
 /*
 Plugin Name: FreedomTranslate WP
 Description: Translate with AI or remote URL with API + custom database cache, role-based credits system, and static strings manager.
-Version: 2.4.4
+Version: 2.4.5
 Author: thefreedom
 Text Domain: freedomtranslate-wp
 Requires at least: 5.8
@@ -787,6 +787,86 @@ function freedomtranslate_get_user_lang() {
 function freedomtranslate_is_language_enabled($lang) {
     $enabled = get_option(FREEDOMTRANSLATE_LANGUAGES_OPTION, array_keys(freedomtranslate_get_all_languages()));
     return is_array($enabled) && in_array($lang, $enabled, true);
+}
+
+/**
+ * Return a map of language_code => priority_index (0, 1, 2, ...) based on the admin drag-and-drop order.
+ *
+ * @return array<string, int>
+ */
+function freedomtranslate_get_language_priority_map() {
+    $enabled = get_option(FREEDOMTRANSLATE_LANGUAGES_OPTION, false);
+    if (!is_array($enabled)) {
+        $enabled = array_keys(freedomtranslate_get_all_languages());
+    }
+    $map = [];
+    $idx = 0;
+    foreach ($enabled as $code) {
+        $code = strtolower(trim((string) $code));
+        if ($code !== '' && !isset($map[$code])) {
+            $map[$code] = $idx++;
+        }
+    }
+    return $map;
+}
+
+/**
+ * Fetch the highest-priority pending job according to the configured language order and content type.
+ *
+ * @return object|null Database row with hash_key, target_lang, post_id, or null if none pending.
+ */
+function freedomtranslate_get_next_pending_job() {
+    global $wpdb;
+    $table        = $wpdb->prefix . 'freedomtranslate_cache';
+    $priority_map = freedomtranslate_get_language_priority_map();
+
+    if (!empty($priority_map)) {
+        $lang_codes   = array_keys($priority_map);
+        $placeholders = implode(', ', array_fill(0, count($lang_codes), '%s'));
+        $params       = array_merge(
+            $lang_codes,
+            $lang_codes,
+            ['%\_the\_title', '%\_the\_content', '%\_the\_excerpt']
+        );
+
+        $sql = $wpdb->prepare(
+            "SELECT hash_key, target_lang, post_id
+             FROM $table
+             WHERE status = 'pending'
+             ORDER BY
+                 CASE WHEN FIELD(LOWER(target_lang), $placeholders) = 0 THEN 999999 ELSE FIELD(LOWER(target_lang), $placeholders) END ASC,
+                 post_id ASC,
+                 CASE
+                     WHEN hash_key LIKE %s THEN 1
+                     WHEN hash_key LIKE %s THEN 2
+                     WHEN hash_key LIKE %s THEN 3
+                     ELSE 4
+                 END ASC
+             LIMIT 1",
+            $params
+        );
+        return $wpdb->get_row($sql);
+    }
+
+    return $wpdb->get_row(
+        $wpdb->prepare(
+            "SELECT hash_key, target_lang, post_id
+             FROM $table
+             WHERE status = 'pending'
+             ORDER BY
+                 post_id ASC,
+                 CASE
+                     WHEN hash_key LIKE %s THEN 1
+                     WHEN hash_key LIKE %s THEN 2
+                     WHEN hash_key LIKE %s THEN 3
+                     ELSE 4
+                 END ASC
+             LIMIT 1",
+            '%\_the\_title',
+            '%\_the\_content',
+            '%\_the\_excerpt'
+        )
+    );
 }
 
 function freedomtranslate_get_all_languages() {
@@ -1706,6 +1786,17 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
             return;
         }
 
+        // Prevent a lower-priority cron event from jumping ahead of a higher-priority pending job
+        $priority_job = freedomtranslate_get_next_pending_job();
+        if ($priority_job && $priority_job->hash_key !== $hash_key) {
+            if ($locked) delete_transient($lock_name);
+            freedomtranslate_remove_crons_by_hash([$hash_key, $priority_job->hash_key]);
+            wp_schedule_single_event(time(), 'freedomtranslate_async_translate', [$priority_job->hash_key, $site_lang, $priority_job->target_lang, (int) $priority_job->post_id, uniqid('', true)]);
+            wp_schedule_single_event(time() + 15, 'freedomtranslate_async_translate', [$hash_key, $site_lang, $user_lang, (int) $post_id, uniqid('', true)]);
+            spawn_cron();
+            return;
+        }
+
         freedomtranslate_update_progress($hash_key, $post_id, $user_lang, 0, 'processing', 0);
 
         if ($locked) delete_transient($lock_name);
@@ -1867,10 +1958,11 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
 
     $wpdb->query($wpdb->prepare("DELETE FROM $table WHERE hash_key LIKE %s", $wpdb->esc_like($hash_key . '_chunk_') . '%'));
 
-    $next_job = $wpdb->get_row("SELECT hash_key, target_lang, post_id FROM $table WHERE status = 'pending' LIMIT 1");
+    $next_job = freedomtranslate_get_next_pending_job();
     if ($next_job) {
         $real_site_lang = freedomtranslate_get_site_source_lang();
         $args           = [$next_job->hash_key, $real_site_lang, $next_job->target_lang, (int) $next_job->post_id, uniqid('', true)];
+        freedomtranslate_remove_crons_by_hash($next_job->hash_key);
         wp_schedule_single_event(time(), 'freedomtranslate_async_translate', $args);
         spawn_cron();
     }
@@ -2208,6 +2300,17 @@ class FreedomTranslate_Registry_Table extends WP_List_Table {
             }
         }
 
+        // Sort language badges per post according to configured priority order
+        $priority_map = freedomtranslate_get_language_priority_map();
+        foreach ($unified_data as &$post_entry) {
+            uksort($post_entry['langs'], function($a, $b) use ($priority_map) {
+                $pa = isset($priority_map[strtolower($a)]) ? $priority_map[strtolower($a)] : 999999;
+                $pb = isset($priority_map[strtolower($b)]) ? $priority_map[strtolower($b)] : 999999;
+                return $pa <=> $pb;
+            });
+        }
+        unset($post_entry);
+
         $data = array_values($unified_data);
 
         $search_query = isset($_REQUEST['s']) ? sanitize_text_field(wp_unslash($_REQUEST['s'])) : '';
@@ -2450,15 +2553,42 @@ class FreedomTranslate_Queue_Table extends WP_List_Table {
             });
         }
 
+        // Sort queue table by execution status, configured language priority, and content type
+        $priority_map    = freedomtranslate_get_language_priority_map();
+        $has_user_sort   = isset($_REQUEST['orderby']);
         $allowed_orderby = ['post_id', 'lang', 'status', 'scheduled'];
-        $orderby         = isset($_REQUEST['orderby']) ? sanitize_key(wp_unslash($_REQUEST['orderby'])) : 'scheduled';
+        $orderby         = $has_user_sort ? sanitize_key(wp_unslash($_REQUEST['orderby'])) : 'scheduled';
         if (!in_array($orderby, $allowed_orderby, true)) {
             $orderby = 'scheduled';
         }
         $order = (isset($_REQUEST['order']) && strtolower(sanitize_text_field(wp_unslash($_REQUEST['order']))) === 'desc') ? 'desc' : 'asc';
 
-        usort($data, function($a, $b) use ($orderby, $order) {
-            $result = ($a[$orderby] == $b[$orderby]) ? 0 : (($a[$orderby] < $b[$orderby]) ? -1 : 1);
+        usort($data, function($a, $b) use ($orderby, $order, $has_user_sort, $priority_map) {
+            $pa = isset($priority_map[strtolower($a['lang'])]) ? $priority_map[strtolower($a['lang'])] : 999999;
+            $pb = isset($priority_map[strtolower($b['lang'])]) ? $priority_map[strtolower($b['lang'])] : 999999;
+
+            if (!$has_user_sort) {
+                $status_rank = ['processing' => 0, 'pending' => 1, 'paused' => 2, 'timeout' => 3, 'cron_only' => 4];
+                $sa = isset($status_rank[$a['status']]) ? $status_rank[$a['status']] : 9;
+                $sb = isset($status_rank[$b['status']]) ? $status_rank[$b['status']] : 9;
+                if ($sa !== $sb) return $sa <=> $sb;
+                if ($pa !== $pb) return $pa <=> $pb;
+                if ($a['post_id'] != $b['post_id']) return $a['post_id'] <=> $b['post_id'];
+
+                $type_rank = function($h) {
+                    if (strpos($h, '_the_title') !== false) return 1;
+                    if (strpos($h, '_the_content') !== false) return 2;
+                    if (strpos($h, '_the_excerpt') !== false) return 3;
+                    return 4;
+                };
+                return $type_rank($a['hash_key']) <=> $type_rank($b['hash_key']);
+            }
+
+            if ($orderby === 'lang') {
+                $result = ($pa === $pb) ? strcmp($a['lang'], $b['lang']) : ($pa <=> $pb);
+            } else {
+                $result = ($a[$orderby] == $b[$orderby]) ? 0 : (($a[$orderby] < $b[$orderby]) ? -1 : 1);
+            }
             return ($order === 'asc') ? $result : -$result;
         });
 
@@ -3114,8 +3244,9 @@ function freedomtranslate_settings_page() {
         $allowed_langs  = freedomtranslate_get_allowed_author_languages();
         $site_lang      = freedomtranslate_get_site_source_lang();
 
-        $selected_langs = array_values(array_filter($raw_langs, function($code) use ($allowed_langs, $site_lang) {
-            return $code !== $site_lang && in_array($code, $allowed_langs, true);
+        // Filter allowed_langs to preserve the configured priority order
+        $selected_langs = array_values(array_filter($allowed_langs, function($code) use ($raw_langs, $site_lang) {
+            return $code !== $site_lang && in_array($code, $raw_langs, true);
         }));
 
         update_user_meta($current_user_id, '_freedomtranslate_direct_last_langs', $selected_langs);
@@ -4547,7 +4678,8 @@ add_action('save_post', function($post_id) {
                 if (isset($_POST['ft_target_langs_present'])) {
                     $allowed_author = freedomtranslate_get_allowed_author_languages();
                     $raw_langs      = isset($_POST['ft_target_langs']) ? array_map('sanitize_text_field', wp_unslash((array) $_POST['ft_target_langs'])) : [];
-                    $clean_langs    = array_values(array_intersect($raw_langs, $allowed_author));
+                    // Intersect starting from allowed_author to preserve configured language priority
+                    $clean_langs    = array_values(array_intersect($allowed_author, $raw_langs));
                     update_post_meta($post_id, '_freedomtranslate_target_langs', $clean_langs);
                 }
             }
