@@ -2,7 +2,7 @@
 /*
 Plugin Name: FreedomTranslate WP
 Description: Translate with AI or remote URL with API + custom database cache, role-based credits system, and static strings manager.
-Version: 2.4.3
+Version: 2.4.4
 Author: thefreedom
 Text Domain: freedomtranslate-wp
 Requires at least: 5.8
@@ -1011,56 +1011,7 @@ function freedomtranslate_protect_shortcodes($html, $use_notranslate_span = true
     return [$html, $placeholders];
 }
 
-function freedomtranslate_restore_shortcodes($html, $placeholders) {
-    foreach ($placeholders as $ph => $original) {
-        $pattern = '/\s*<span[^>]*translate="no"[^>]*>\s*' . preg_quote($ph, '/') . '\s*<\/span>\s*/i';
-        if (preg_match($pattern, $html)) {
-            $html = preg_replace_callback($pattern, function() use ($original) {
-                return $original;
-            }, $html);
-        } else {
-            $html = str_replace($ph, $original, $html);
-        }
-    }
-    return $html;
-}
 
-function freedomtranslate_protect_gutenberg_blocks($html, $use_notranslate_span = true) {
-    $placeholders = [];
-
-    if (preg_match_all('/<!--\s*\/?\s*wp:[^>]+-->/is', $html, $matches)) {
-        $count = 0;
-        foreach ($matches[0] as $match) {
-            $ph         = '[[FTWP_' . $count . ']]';
-            $wrapped_ph = freedomtranslate_wrap_placeholder($ph, $use_notranslate_span);
-
-            $placeholders[$ph] = $match;
-            $pos = strpos($html, $match);
-            if ($pos !== false) {
-                $html = substr_replace($html, $wrapped_ph, $pos, strlen($match));
-            }
-            $count++;
-        }
-    }
-    return [$html, $placeholders];
-}
-
-function freedomtranslate_restore_gutenberg_blocks($html, $placeholders) {
-    foreach ($placeholders as $ph => $original) {
-        $pattern = '/\s*<span[^>]*translate="no"[^>]*>\s*' . preg_quote($ph, '/') . '\s*<\/span>\s*/i';
-        if (preg_match($pattern, $html)) {
-            $html = preg_replace_callback($pattern, function() use ($original) {
-                return $original;
-            }, $html);
-        } else {
-            $html = str_replace($ph, $original, $html);
-        }
-    }
-
-    $html = preg_replace('/\[\[FTWP_\d+\]\]/i', '', $html);
-
-    return $html;
-}
 
 function freedomtranslate_protect_formatting_spaces($html, $use_notranslate_span = true) {
     $placeholders = [];
@@ -1095,19 +1046,6 @@ function freedomtranslate_protect_formatting_spaces($html, $use_notranslate_span
     return [$html, $placeholders];
 }
 
-function freedomtranslate_restore_formatting_spaces($html, $placeholders) {
-    foreach ($placeholders as $ph => $original_space) {
-        $pattern = '/<span[^>]*translate="no"[^>]*>\s*' . preg_quote($ph, '/') . '\s*<\/span>/i';
-        if (preg_match($pattern, $html)) {
-            $html = preg_replace_callback($pattern, function() use ($original_space) {
-                return $original_space;
-            }, $html);
-        } else {
-            $html = str_replace($ph, $original_space, $html);
-        }
-    }
-    return $html;
-}
 
 function freedomtranslate_translate_google_official($text, $source, $target, $format = 'text') {
     $api_key = get_option(FREEDOMTRANSLATE_GOOGLE_API_KEY_OPTION, '');
@@ -1223,6 +1161,7 @@ function freedomtranslate_translate_ollama($text, $source, $target, $format = 't
                   "CRITICAL RULES:\n" .
                   "- Translate 100% of the {$full_source} prose into {$full_target}. NEVER return untranslated {$full_source} sentences.\n" .
                   "- Preserve all HTML tags, attributes (href, src, class, id), spaces around inline tags, and placeholder tokens like [[FTWP_0]], [[FTSC_0]], [[FTSPB0]], [PH_...] untouched.\n" .
+                  "- NEVER add spaces inside placeholder brackets (keep [[FTWP_0]] exact, never write [ [FTWP_0] ]).\n" .
                   "- Return ONLY the translated HTML.\n\n" .
                   "HTML to translate:\n{$text}";
     } else {
@@ -1317,6 +1256,7 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
                   "CRITICAL RULES:\n" .
                   "- Translate 100% of the {$full_source} prose into {$full_target}. NEVER return untranslated {$full_source} sentences.\n" .
                   "- Preserve all HTML tags, attributes (href, src, class, id), spaces around inline tags, and placeholder tokens like [[FTWP_0]], [[FTSC_0]], [[FTSPB0]], [PH_...] untouched.\n" .
+                  "- NEVER add spaces inside placeholder brackets (keep [[FTWP_0]] exact, never write [ [FTWP_0] ]).\n" .
                   "- Return ONLY the translated HTML.\n\n" .
                   "HTML to translate:\n{$text}";
     } else {
@@ -1392,6 +1332,97 @@ function freedomtranslate_do_api_translation($text, $source, $target, $format = 
     }
 }
 
+// (Section 4 - Resilient Placeholder Restoration)
+
+/**
+ * Build a regex pattern that matches a placeholder token even if an LLM inserts spaces inside brackets
+ * (e.g., "[[FTWP_0]]", "[ [FTWP_0] ]", "[[ FTWP_0 ]]").
+ *
+ * @param string $placeholder Original placeholder token.
+ * @return string Regex fragment without delimiters.
+ */
+function freedomtranslate_build_placeholder_regex($placeholder) {
+    if (strpos($placeholder, '[[') === 0 && substr($placeholder, -2) === ']]') {
+        $inner = substr($placeholder, 2, -2);
+        return '\[\s*\[\s*' . preg_quote(trim($inner), '/') . '\s*\]\s*\]';
+    }
+    if (strpos($placeholder, '[') === 0 && substr($placeholder, -1) === ']') {
+        $inner = substr($placeholder, 1, -1);
+        return '\[\s*' . preg_quote(trim($inner), '/') . '\s*\]';
+    }
+    return preg_quote($placeholder, '/');
+}
+
+function freedomtranslate_restore_shortcodes($html, $placeholders) {
+    foreach ($placeholders as $ph => $original) {
+        $token_regex  = freedomtranslate_build_placeholder_regex($ph);
+        $span_pattern = '/\s*<span[^>]*translate="no"[^>]*>\s*' . $token_regex . '\s*<\/span>\s*/i';
+
+        if (preg_match($span_pattern, $html)) {
+            $html = preg_replace_callback($span_pattern, function() use ($original) {
+                return $original;
+            }, $html);
+        } else {
+            $plain_pattern = '/ ?' . $token_regex . ' ?/i';
+            $html = preg_replace_callback($plain_pattern, function() use ($original) {
+                return $original;
+            }, $html);
+        }
+    }
+    return $html;
+}
+
+function freedomtranslate_restore_gutenberg_blocks($html, $placeholders) {
+    foreach ($placeholders as $ph => $original) {
+        $token_regex  = freedomtranslate_build_placeholder_regex($ph);
+        $span_pattern = '/\s*<span[^>]*translate="no"[^>]*>\s*' . $token_regex . '\s*<\/span>\s*/i';
+
+        if (preg_match($span_pattern, $html)) {
+            $html = preg_replace_callback($span_pattern, function() use ($original) {
+                return $original;
+            }, $html);
+        } else {
+            $plain_pattern = '/ ?' . $token_regex . ' ?/i';
+            $html = preg_replace_callback($plain_pattern, function() use ($original) {
+                return $original;
+            }, $html);
+        }
+    }
+
+    // Strip any unmapped Gutenberg placeholders even if brackets contain spaces
+    $html = preg_replace('/ ?\[\s*\[\s*FTWP_\d+\s*\]\s*\] ?/i', '', $html);
+
+    return $html;
+}
+
+function freedomtranslate_restore_formatting_spaces($html, $placeholders) {
+    foreach ($placeholders as $ph => $original_space) {
+        $token_regex  = freedomtranslate_build_placeholder_regex($ph);
+        $span_pattern = '/<span[^>]*translate="no"[^>]*>\s*' . $token_regex . '\s*<\/span>/i';
+
+        if (preg_match($span_pattern, $html)) {
+            $html = preg_replace_callback($span_pattern, function() use ($original_space) {
+                return $original_space;
+            }, $html);
+        } else {
+            $html = preg_replace_callback('/' . $token_regex . '/i', function() use ($original_space) {
+                return $original_space;
+            }, $html);
+        }
+    }
+    return $html;
+}
+
+function freedomtranslate_restore_excluded_words_in_html($text, $placeholders) {
+    foreach ($placeholders as $placeholder => $original_word) {
+        $token_regex = freedomtranslate_build_placeholder_regex($placeholder);
+        $text = preg_replace_callback('/' . $token_regex . '/i', function() use ($original_word) {
+            return $original_word;
+        }, $text);
+    }
+    return $text;
+}
+
 function freedomtranslate_protect_excluded_words_in_html($html, $excluded_words) {
     if (empty($excluded_words) || trim($html) === '') {
         return [$html, []];
@@ -1439,15 +1470,6 @@ function freedomtranslate_protect_excluded_words_in_html($html, $excluded_words)
     }
 
     return [$result, $placeholders];
-}
-
-function freedomtranslate_restore_excluded_words_in_html($text, $placeholders) {
-    foreach ($placeholders as $placeholder => $original_word) {
-        $text = preg_replace_callback('/' . preg_quote($placeholder, '/') . '/i', function() use ($original_word) {
-            return $original_word;
-        }, $text);
-    }
-    return $text;
 }
 
 function freedomtranslate_get_ttl_days($post_id = 0) {
