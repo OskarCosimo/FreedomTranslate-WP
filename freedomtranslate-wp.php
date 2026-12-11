@@ -1413,6 +1413,26 @@ function freedomtranslate_restore_formatting_spaces($html, $placeholders) {
     return $html;
 }
 
+function freedomtranslate_protect_gutenberg_blocks($html, $use_notranslate_span = true) {
+    $placeholders = [];
+
+    if (preg_match_all('/<!--\s*\/?wp:[\s\S]*?-->/', $html, $matches)) {
+        $count = 0;
+        foreach ($matches[0] as $match) {
+            $ph         = '[[FTWP_' . $count . ']]';
+            $wrapped_ph = freedomtranslate_wrap_placeholder($ph, $use_notranslate_span);
+
+            $placeholders[$ph] = $match;
+            $pos = strpos($html, $match);
+            if ($pos !== false) {
+                $html = substr_replace($html, $wrapped_ph, $pos, strlen($match));
+            }
+            $count++;
+        }
+    }
+    return [$html, $placeholders];
+}
+
 function freedomtranslate_restore_excluded_words_in_html($text, $placeholders) {
     foreach ($placeholders as $placeholder => $original_word) {
         $token_regex = freedomtranslate_build_placeholder_regex($placeholder);
@@ -4063,7 +4083,7 @@ update_option(FREEDOMTRANSLATE_OPENAI_DISABLE_THINK_OPTION, $openai_disable_thin
                 <?php if ($is_admin): ?>
                 <form method="post" onsubmit="return confirm('<?php echo esc_js(__('Are you sure you want to delete ALL pending background translations and cronjobs?', 'freedomtranslate-wp')); ?>');">
                     <?php wp_nonce_field('freedomtranslate_purge_cron', 'freedomtranslate_nonce_cron'); ?>
-                    <input type="submit" name="freedomtranslate_purge_cron" class="button button-secondary" style="border-color: #d63638; color: #d63638;" value="<?php esc_attr_e('Clear ALL Pending Jobs (Panic Button)', 'freedomtranslate-wp'); ?>">
+                    <input type="submit" name="freedomtranslate_purge_cron" class="button button-secondary" style="border-color: #d63638; color: #d63638;" value="<?php esc_attr_e('Clear ALL Pending Jobs', 'freedomtranslate-wp'); ?>">
                 </form>
                 <?php endif; ?>
             </div>
