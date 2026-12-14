@@ -786,7 +786,8 @@ function freedomtranslate_add_language_rewrite_rules($rules) {
         }, $query);
 
         $separator = (strpos($shifted_query, '?') !== false) ? '&' : '?';
-        $lang_rules[$lang_pattern . '/' . $clean_regex] = $shifted_query . $separator . 'ft_lang=$matches[1]';
+        // Wrap $clean_regex in a non-capturing group to preserve regex precedence when rules contain '|'
+        $lang_rules[$lang_pattern . '/(?:' . $clean_regex . ')'] = $shifted_query . $separator . 'ft_lang=$matches[1]';
     }
 
     return $lang_rules + $rules;
@@ -818,11 +819,91 @@ function freedomtranslate_parse_pretty_lang_request($query_vars) {
     return $query_vars;
 }
 
+/**
+ * Resolve SEO language-prefixed URLs before WP::parse_request() runs so pages, custom post types,
+ * and plugin endpoints always match natively without rewrite rule ordering conflicts.
+ */
+add_filter('do_parse_request', function($do_parse, $wp, $extra_query_vars) {
+    if (!$do_parse || is_admin() || wp_doing_ajax() || wp_doing_cron() || (defined('REST_REQUEST') && REST_REQUEST)) {
+        return $do_parse;
+    }
+    if (get_option(FREEDOMTRANSLATE_SEO_PERMALINKS_OPTION, '0') !== '1') {
+        return $do_parse;
+    }
+    if (empty($_SERVER['REQUEST_URI'])) {
+        return $do_parse;
+    }
+
+    $raw_uri   = (string) preg_replace('/[\x00-\x1F\x7F]/', '', wp_unslash((string) $_SERVER['REQUEST_URI']));
+    $q_pos     = strpos($raw_uri, '?');
+    $uri_path  = ($q_pos !== false) ? substr($raw_uri, 0, $q_pos) : $raw_uri;
+    $uri_query = ($q_pos !== false) ? substr($raw_uri, $q_pos) : '';
+
+    $site_path = wp_parse_url(home_url(), PHP_URL_PATH);
+    $site_path = $site_path ? rtrim($site_path, '/') : '';
+
+    $rel_path = $uri_path;
+    if ($site_path !== '' && strpos($uri_path, $site_path) === 0) {
+        $rel_path = substr($uri_path, strlen($site_path));
+    }
+
+    if (preg_match('#^/([a-z]{2})(/.*)?$#i', '/' . ltrim($rel_path, '/'), $matches)) {
+        $lang_code = strtolower($matches[1]);
+        $rest_path = (isset($matches[2]) && $matches[2] !== '') ? $matches[2] : '/';
+
+        // Do not intercept system or API endpoints
+        if (preg_match('#^/(?:wp-json|wp-sitemap|sitemap|robots\.txt|favicon\.ico|\.well-known|wp-admin|wp-content|wp-includes)(?:/|$)#i', $rest_path)) {
+            return $do_parse;
+        }
+
+        if (freedomtranslate_is_language_enabled($lang_code)) {
+            if (!defined('FREEDOMTRANSLATE_IS_PRETTY_URL')) {
+                define('FREEDOMTRANSLATE_IS_PRETTY_URL', $lang_code);
+            }
+            if (!defined('FT_IS_PRETTY_URL')) {
+                // Backward-compatibility alias
+                define('FT_IS_PRETTY_URL', $lang_code);
+            }
+            $GLOBALS['freedomtranslate_pretty_lang']     = $lang_code;
+            $GLOBALS['freedomtranslate_orig_request_uri'] = $_SERVER['REQUEST_URI'];
+
+            $new_uri_path           = ($site_path !== '' ? $site_path : '') . $rest_path;
+            $_SERVER['REQUEST_URI'] = $new_uri_path . $uri_query;
+
+            if (!empty($_SERVER['PATH_INFO'])) {
+                $GLOBALS['freedomtranslate_orig_path_info'] = $_SERVER['PATH_INFO'];
+                $raw_path_info                              = wp_unslash((string) $_SERVER['PATH_INFO']);
+                $stripped_pi                                = preg_replace('#^/' . preg_quote($lang_code, '#') . '(?:/|$)#i', '/', $raw_path_info);
+                $_SERVER['PATH_INFO']                       = ($stripped_pi !== null && $stripped_pi !== '') ? $stripped_pi : '/';
+            }
+        }
+    }
+
+    return $do_parse;
+}, 1, 3);
+
+/**
+ * Restore the original REQUEST_URI and PATH_INFO immediately after WP::parse_request() finishes
+ * so canonical redirects, SEO redirector, and downstream hooks see the prefixed URL.
+ */
+function freedomtranslate_restore_original_request_vars() {
+    if (isset($GLOBALS['freedomtranslate_orig_request_uri'])) {
+        $_SERVER['REQUEST_URI'] = $GLOBALS['freedomtranslate_orig_request_uri'];
+        unset($GLOBALS['freedomtranslate_orig_request_uri']);
+    }
+    if (isset($GLOBALS['freedomtranslate_orig_path_info'])) {
+        $_SERVER['PATH_INFO'] = $GLOBALS['freedomtranslate_orig_path_info'];
+        unset($GLOBALS['freedomtranslate_orig_path_info']);
+    }
+}
+add_action('parse_request', 'freedomtranslate_restore_original_request_vars', 0);
+add_action('wp', 'freedomtranslate_restore_original_request_vars', 0);
+
 // One-time automatic flush of rewrite rules after updating to native rules
 add_action('admin_init', function() {
-    if (get_option('freedomtranslate_rewrite_rules_ver') !== '1') {
+    if (get_option('freedomtranslate_rewrite_rules_ver') !== '2') {
         flush_rewrite_rules(false);
-        update_option('freedomtranslate_rewrite_rules_ver', '1', false);
+        update_option('freedomtranslate_rewrite_rules_ver', '2', false);
     }
 });
 
