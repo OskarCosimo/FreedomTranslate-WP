@@ -2,7 +2,7 @@
 /*
 Plugin Name: FreedomTranslate WP
 Description: Translate with AI or remote URL with API + custom database cache, role-based credits system, and static strings manager.
-Version: 2.5.2
+Version: 2.5.3
 Author: thefreedom
 Text Domain: freedomtranslate-wp
 Requires at least: 5.8
@@ -14,7 +14,7 @@ License URI: https://www.gnu.org/licenses/gpl-3.0.html
 defined('ABSPATH') or die('No script kiddies please!');
 
 // Plugin constants
-define('FREEDOMTRANSLATE_VERSION',                      '2.5.2');
+define('FREEDOMTRANSLATE_VERSION',                      '2.5.3');
 define('FREEDOMTRANSLATE_CACHE_GROUP',                  'freedomtranslate_cache');
 define('FREEDOMTRANSLATE_API_URL_OPTION',               'freedomtranslate_api_url');
 define('FREEDOMTRANSLATE_API_URL_DEFAULT',              'http://localhost:5000/translate');
@@ -36,6 +36,10 @@ define('FREEDOMTRANSLATE_NUM_CTX_OPTION',               'freedomtranslate_num_ct
 define('FREEDOMTRANSLATE_OPENAI_MODEL_OPTION',          'freedomtranslate_openai_model');
 define('FREEDOMTRANSLATE_OPENAI_MAX_TOKENS_OPTION',     'freedomtranslate_openai_max_tokens');
 define('FREEDOMTRANSLATE_OPENAI_DISABLE_THINK_OPTION',  'freedomtranslate_openai_disable_think');
+define('FREEDOMTRANSLATE_OPENAI_REP_PENALTY_OPTION',    'freedomtranslate_openai_repetition_penalty');
+define('FREEDOMTRANSLATE_OPENAI_REP_CTX_OPTION',        'freedomtranslate_openai_repetition_context_size');
+define('FREEDOMTRANSLATE_OPENAI_FREQ_PENALTY_OPTION',   'freedomtranslate_openai_frequency_penalty');
+define('FREEDOMTRANSLATE_OPENAI_STOP_OPTION',           'freedomtranslate_openai_stop_sequences');
 define('FREEDOMTRANSLATE_SEO_PERMALINKS_OPTION',        'freedomtranslate_seo_permalinks');
 define('FREEDOMTRANSLATE_AI_LABEL_ENABLE_OPTION',       'freedomtranslate_ai_label_enable');
 define('FREEDOMTRANSLATE_AI_LABEL_TEXT_OPTION',         'freedomtranslate_ai_label_text');
@@ -74,6 +78,10 @@ function freedomtranslate_get_non_autoload_options() {
         FREEDOMTRANSLATE_OPENAI_MODEL_OPTION,
         FREEDOMTRANSLATE_OPENAI_MAX_TOKENS_OPTION,
         FREEDOMTRANSLATE_OPENAI_DISABLE_THINK_OPTION,
+        FREEDOMTRANSLATE_OPENAI_REP_PENALTY_OPTION,
+        FREEDOMTRANSLATE_OPENAI_REP_CTX_OPTION,
+        FREEDOMTRANSLATE_OPENAI_FREQ_PENALTY_OPTION,
+        FREEDOMTRANSLATE_OPENAI_STOP_OPTION,
         FREEDOMTRANSLATE_CREDITS_ENABLED_OPTION,
         FREEDOMTRANSLATE_CREDITS_GLOBAL_LIMIT_OPTION,
         FREEDOMTRANSLATE_CREDITS_PERIOD_OPTION,
@@ -1545,7 +1553,8 @@ function freedomtranslate_translate_libre($text, $source, $target, $format = 'te
 
 function freedomtranslate_clean_ollama_translation($text) {
     $text = (string) $text;
-    $text = preg_replace('/<think(?:ing)?>.*?<\/think(?:ing)?>/is', '', $text) ?? $text;
+    $text = preg_replace('/<(?:think|thinking|thought)>.*?<\/(?:think|thinking|thought)>/is', '', $text) ?? $text;
+    $text = preg_replace('/<(?:think|thinking|thought)>[\s\S]*$/i', '', $text) ?? $text;
     $text = preg_replace('/<\|channel>thought[\s\S]*?<channel\|>/i', '', $text) ?? $text;
     $text = preg_replace('/<\|channel>thought[\s\S]*$/i', '', $text) ?? $text;
     $text = trim($text);
@@ -1567,9 +1576,14 @@ function freedomtranslate_translate_ollama($text, $source, $target, $format = 't
         $api_url = rtrim($api_url, '/') . '/api/generate';
     }
 
-    $model_name = get_option('freedomtranslate_ollama_model', 'gemma4-translate');
-    $keep_alive = get_option('freedomtranslate_keep_alive', '1m');
-    $timeout    = (int) get_option('freedomtranslate_api_timeout', 120);
+    $model_name = trim((string) get_option('freedomtranslate_ollama_model', ''));
+    if ($model_name === '') {
+        return new WP_Error('missing_model', 'No Ollama model configured in plugin settings');
+    }
+
+    $keep_alive    = get_option('freedomtranslate_keep_alive', '1m');
+    $timeout       = (int) get_option('freedomtranslate_api_timeout', 120);
+    $disable_think = (get_option('freedomtranslate_ollama_disable_think', '1') === '1');
 
     $lang_map = [
         'ar' => 'Arabic',     'az' => 'Azerbaijani', 'bg' => 'Bulgarian',  'zh' => 'Chinese',
@@ -1585,9 +1599,14 @@ function freedomtranslate_translate_ollama($text, $source, $target, $format = 't
     $full_source = isset($lang_map[strtolower($source)]) ? $lang_map[strtolower($source)] : $source;
     $full_target = isset($lang_map[strtolower($target)]) ? $lang_map[strtolower($target)] : $target;
 
+    if ($disable_think) {
+        $think_instruction = "/no_think\nYou are a direct translation engine. DO NOT THINK. DO NOT USE THINK TAGS.\n";
+    } else {
+        $think_instruction = "You are a professional translation engine.\n";
+    }
+
     if ($format === 'html') {
-        $prompt = "/no_think\n" .
-                  "You are a direct translation engine. DO NOT THINK. DO NOT USE THINK TAGS.\n" .
+        $prompt = $think_instruction .
                   "Translate ALL visible text (including quoted text and text inside <em>, <strong>, <a>) in the following HTML from {$full_source} to {$full_target}.\n" .
                   "CRITICAL RULES:\n" .
                   "- Translate 100% of the {$full_source} prose into {$full_target}. NEVER return untranslated {$full_source} sentences.\n" .
@@ -1596,17 +1615,15 @@ function freedomtranslate_translate_ollama($text, $source, $target, $format = 't
                   "- Return ONLY the translated HTML.\n\n" .
                   "HTML to translate:\n{$text}";
     } else {
-        $prompt = "/no_think\n" .
-                  "You are a direct translation engine. DO NOT THINK. DO NOT USE THINK TAGS.\n" .
+        $prompt = $think_instruction .
                   "Translate from {$full_source} to {$full_target}.\n" .
                   "CRITICAL RULE: Provide ONLY the translated {$full_target} text. NO explanations. NO introductions.\n\n" .
                   "Text to translate:\n{$text}";
     }
 
-    $num_ctx         = (int) get_option(FREEDOMTRANSLATE_NUM_CTX_OPTION, 4096);
-    $chars_per_chunk = (int) get_option(FREEDOMTRANSLATE_CHUNK_SIZE_OPTION, 500);
-    $actual_len      = function_exists('mb_strlen') ? mb_strlen($text, 'UTF-8') : strlen($text);
-    $num_predict     = max($chars_per_chunk, $actual_len) + 1000;
+    $num_ctx     = (int) get_option(FREEDOMTRANSLATE_NUM_CTX_OPTION, 4096);
+    $actual_len  = function_exists('mb_strlen') ? mb_strlen($text, 'UTF-8') : strlen($text);
+    $num_predict = max(512, (int) ceil($actual_len * 1.5) + 256);
 
     $payload = [
         'model'      => $model_name,
@@ -1622,7 +1639,7 @@ function freedomtranslate_translate_ollama($text, $source, $target, $format = 't
         ],
     ];
 
-    if (get_option('freedomtranslate_ollama_disable_think', '1') === '1') {
+    if ($disable_think) {
         $payload['think'] = false;
     }
 
@@ -1646,7 +1663,7 @@ function freedomtranslate_translate_ollama($text, $source, $target, $format = 't
 }
 
 /**
- * Native OpenAI-compatible Chat Completions integration (OpenAI, MLX-LM, LM Studio, vLLM).
+ * Native OpenAI-compatible Chat Completions integration (OpenAI, MLX-LM, MLX-VLM, LM Studio, vLLM).
  */
 function freedomtranslate_translate_openai($text, $source, $target, $format = 'text', $job_id = '', $temperature = 0.1) {
     $api_url = freedomtranslate_sanitize_api_url(get_option(FREEDOMTRANSLATE_API_URL_OPTION, 'https://api.openai.com/v1/chat/completions'));
@@ -1666,13 +1683,15 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
     }
 
     $api_key    = trim((string) get_option(FREEDOMTRANSLATE_API_KEY_OPTION, ''));
-    $model_name = get_option(FREEDOMTRANSLATE_OPENAI_MODEL_OPTION, 'mlx-community/gemma-4-12B-it-4bit');
-    $timeout    = (int) get_option('freedomtranslate_api_timeout', 120);
+    $model_name = trim((string) get_option(FREEDOMTRANSLATE_OPENAI_MODEL_OPTION, ''));
+    if ($model_name === '') {
+        return new WP_Error('missing_model', 'No OpenAI-compatible model configured in plugin settings');
+    }
 
+    $timeout            = (int) get_option('freedomtranslate_api_timeout', 120);
     $parsed_host        = wp_parse_url($api_url, PHP_URL_HOST);
     $is_official_openai = ($parsed_host && strcasecmp($parsed_host, 'api.openai.com') === 0);
     $disable_think      = (get_option(FREEDOMTRANSLATE_OPENAI_DISABLE_THINK_OPTION, '1') === '1');
-    $is_gemma           = (stripos($model_name, 'gemma') !== false);
 
     $lang_map = [
         'ar' => 'Arabic',     'az' => 'Azerbaijani', 'bg' => 'Bulgarian',  'zh' => 'Chinese',
@@ -1712,9 +1731,9 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
 
     $configured_max = max(64, (int) get_option(FREEDOMTRANSLATE_OPENAI_MAX_TOKENS_OPTION, 4096));
     $actual_len     = function_exists('mb_strlen') ? mb_strlen($text, 'UTF-8') : strlen($text);
-    $max_tokens     = max($configured_max, min(16384, $actual_len + 1000));
+    $max_tokens     = min($configured_max, max(512, (int) ceil($actual_len * 1.5) + 256));
 
-    $payload = [
+    $base_payload = [
         'model'       => $model_name,
         'messages'    => [
             ['role' => 'user', 'content' => $prompt],
@@ -1725,11 +1744,37 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
         'max_tokens'  => $max_tokens,
     ];
 
-    // Send chat_template_kwargs for local MLX-LM/vLLM servers, but omit on official api.openai.com to prevent 400 errors
-    if (!$is_official_openai && $disable_think) {
-        $payload['chat_template_kwargs'] = ['enable_thinking' => false];
-        if ($is_gemma) {
-            $payload['stop'] = ['<|channel>thought'];
+    $payload = $base_payload;
+
+    $freq_penalty = get_option(FREEDOMTRANSLATE_OPENAI_FREQ_PENALTY_OPTION, '');
+    if ($freq_penalty !== '' && is_numeric($freq_penalty)) {
+        $payload['frequency_penalty'] = (float) $freq_penalty;
+    }
+
+    $stop_raw = (string) get_option(FREEDOMTRANSLATE_OPENAI_STOP_OPTION, '');
+    if (trim($stop_raw) !== '') {
+        $stop_lines = preg_split('/\R/', $stop_raw);
+        $stop_list  = is_array($stop_lines)
+            ? array_values(array_filter(array_map('trim', $stop_lines), function($v) { return $v !== ''; }))
+            : [];
+        if (!empty($stop_list)) {
+            $payload['stop'] = $stop_list;
+        }
+    }
+
+    if (!$is_official_openai) {
+        $rep_penalty = get_option(FREEDOMTRANSLATE_OPENAI_REP_PENALTY_OPTION, '');
+        if ($rep_penalty !== '' && is_numeric($rep_penalty) && (float) $rep_penalty > 0) {
+            $payload['repetition_penalty'] = (float) $rep_penalty;
+        }
+
+        $rep_ctx = get_option(FREEDOMTRANSLATE_OPENAI_REP_CTX_OPTION, '');
+        if ($rep_ctx !== '' && is_numeric($rep_ctx) && (int) $rep_ctx > 0) {
+            $payload['repetition_context_size'] = (int) $rep_ctx;
+        }
+
+        if ($disable_think) {
+            $payload['chat_template_kwargs'] = ['enable_thinking' => false];
         }
     }
 
@@ -1750,6 +1795,21 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
 
     $status_code = (int) wp_remote_retrieve_response_code($response);
     $json        = json_decode(wp_remote_retrieve_body($response), true);
+
+    if (in_array($status_code, [400, 422], true) && $payload !== $base_payload) {
+        $response = wp_remote_post($api_url, [
+            'headers' => $headers,
+            'body'    => wp_json_encode($base_payload),
+            'timeout' => $timeout,
+        ]);
+
+        if (is_wp_error($response)) {
+            return $response;
+        }
+
+        $status_code = (int) wp_remote_retrieve_response_code($response);
+        $json        = json_decode(wp_remote_retrieve_body($response), true);
+    }
 
     if ($status_code >= 400 || isset($json['error'])) {
         $err_msg = isset($json['error']['message']) ? $json['error']['message'] : ('HTTP ' . $status_code);
@@ -2340,7 +2400,7 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
         }
 
         while ($retry_count < $max_retries) {
-            $temp             = ($retry_count === 0) ? 0.1 : 0.25;
+            $temp             = ($retry_count === 0) ? 0.1 : (($retry_count === 1) ? 0.4 : 0.7);
             $translated_chunk = freedomtranslate_do_api_translation($protected_chunk, $site_lang, $user_lang, 'html', $hash_key, $temp);
 
             if (!is_wp_error($translated_chunk)) {
@@ -2351,18 +2411,19 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
                 $plain_out = trim(wp_strip_all_tags($clean_out));
                 $plain_len = function_exists('mb_strlen') ? mb_strlen($plain_src, 'UTF-8') : strlen($plain_src);
 
-                $has_channel_leak = (stripos($raw_out, '<|channel') !== false);
-                $is_empty_output  = ($plain_out === '');
-                $is_untranslated  = ($site_lang !== $user_lang && $plain_len > 40 && $plain_src === $plain_out);
+                $has_think_leak  = (stripos($raw_out, '<|channel') !== false || stripos($raw_out, '<think') !== false);
+                $is_empty_output = ($plain_out === '');
+                $has_rep_loop    = (strlen($plain_out) <= 8000 && preg_match('/(.{10,80}?)\1{6,}/su', $plain_out) === 1);
+                $is_untranslated = ($site_lang !== $user_lang && $plain_len > 40 && $plain_src === $plain_out);
 
-                if ($has_channel_leak || $is_empty_output || $is_untranslated) {
+                if ($has_think_leak || $is_empty_output || $has_rep_loop || $is_untranslated) {
                     if ($retry_count < ($max_retries - 1)) {
                         $retry_count++;
                         sleep(2);
                         continue;
                     }
-                    if ($has_channel_leak || $is_empty_output) {
-                        $translated_chunk = new WP_Error('invalid_ai_output', 'AI returned thinking tokens or empty translation');
+                    if ($has_think_leak || $is_empty_output || $has_rep_loop) {
+                        $translated_chunk = new WP_Error('invalid_ai_output', 'AI returned thinking tokens, repetition loop, or empty translation');
                     }
                 }
                 break;
@@ -4163,6 +4224,26 @@ function freedomtranslate_settings_page() {
         $openai_disable_think = isset($_POST['freedomtranslate_openai_disable_think']) ? '1' : '0';
         update_option(FREEDOMTRANSLATE_OPENAI_DISABLE_THINK_OPTION, $openai_disable_think, false);
 
+        if (isset($_POST['freedomtranslate_openai_repetition_penalty'])) {
+            $raw_rep = trim(sanitize_text_field(wp_unslash((string) $_POST['freedomtranslate_openai_repetition_penalty'])));
+            $val_rep = ($raw_rep === '') ? '' : (string) round(max(0.0, min(5.0, (float) $raw_rep)), 2);
+            update_option(FREEDOMTRANSLATE_OPENAI_REP_PENALTY_OPTION, $val_rep, false);
+        }
+        if (isset($_POST['freedomtranslate_openai_repetition_context_size'])) {
+            $raw_ctx = trim(sanitize_text_field(wp_unslash((string) $_POST['freedomtranslate_openai_repetition_context_size'])));
+            $val_ctx = ($raw_ctx === '') ? '' : (string) max(1, min(4096, absint($raw_ctx)));
+            update_option(FREEDOMTRANSLATE_OPENAI_REP_CTX_OPTION, $val_ctx, false);
+        }
+        if (isset($_POST['freedomtranslate_openai_frequency_penalty'])) {
+            $raw_freq = trim(sanitize_text_field(wp_unslash((string) $_POST['freedomtranslate_openai_frequency_penalty'])));
+            $val_freq = ($raw_freq === '') ? '' : (string) round(max(-2.0, min(2.0, (float) $raw_freq)), 2);
+            update_option(FREEDOMTRANSLATE_OPENAI_FREQ_PENALTY_OPTION, $val_freq, false);
+        }
+        if (isset($_POST['freedomtranslate_openai_stop_sequences'])) {
+            $stop_raw = sanitize_textarea_field(wp_unslash((string) $_POST['freedomtranslate_openai_stop_sequences']));
+            update_option(FREEDOMTRANSLATE_OPENAI_STOP_OPTION, $stop_raw, false);
+        }
+
         $prewarm = isset($_POST['freedomtranslate_prewarm_on_save']) ? '1' : '0';
         update_option(FREEDOMTRANSLATE_PREWARM_OPTION, $prewarm, false);
 
@@ -4424,7 +4505,7 @@ function freedomtranslate_settings_page() {
                         <th scope="row"><?php esc_html_e('Translation Service', 'freedomtranslate-wp'); ?></th>
                         <td>
                             <label><input type="radio" name="translation_service" value="ollama" <?php checked($current_service, 'ollama'); ?>> Ollama (Local AI Server)</label><br>
-                            <label><input type="radio" name="translation_service" value="openai" <?php checked($current_service, 'openai'); ?>> OpenAI Engine (OpenAI / MLX-LM / LM Studio / vLLM)</label><br>
+                            <label><input type="radio" name="translation_service" value="openai" <?php checked($current_service, 'openai'); ?>> OpenAI Engine (OpenAI / MLX / LM Studio / vLLM)</label><br>
                             <label><input type="radio" name="translation_service" value="libretranslate" <?php checked($current_service, 'libretranslate'); ?>> LibreTranslate API</label><br>
                             <label><input type="radio" name="translation_service" value="google_official" <?php checked($current_service, 'google_official'); ?>> Google Translate Official API</label><br>
                             <label><input type="radio" name="translation_service" value="googlehash" <?php checked($current_service, 'googlehash'); ?>> Google Hash (Free/On-the-fly)</label>
@@ -4435,21 +4516,21 @@ function freedomtranslate_settings_page() {
                         <th scope="row"><label for="freedomtranslate_api_url"><?php esc_html_e('API Server URL', 'freedomtranslate-wp'); ?></label></th>
                         <td>
                             <input type="url" id="freedomtranslate_api_url" name="freedomtranslate_api_url" value="<?php echo esc_attr($api_url); ?>" class="regular-text">
-                            <p class="description">Ollama: http://localhost:11434 | OpenAI / MLX-LM: http://localhost:11435/v1/chat/completions | LibreTranslate: http://localhost:5000/translate</p>
+                            <p class="description">Ollama: http://localhost:11434 | OpenAI / MLX: http://localhost:11435/v1/chat/completions | LibreTranslate: http://localhost:5000/translate</p>
                         </td>
                     </tr>
                     <tr valign="top" class="ft-row-shared">
                         <th scope="row"><label for="freedomtranslate_api_key"><?php esc_html_e('API Secret Key', 'freedomtranslate-wp'); ?></label></th>
                         <td>
                             <input type="password" id="freedomtranslate_api_key" name="freedomtranslate_api_key" value="<?php echo esc_attr($api_key); ?>" class="regular-text" autocomplete="new-password">
-                            <p class="description"><?php esc_html_e('Leave blank if your local Ollama or LibreTranslate instance does not require authentication.', 'freedomtranslate-wp'); ?></p>
+                            <p class="description"><?php esc_html_e('Leave blank if your local server does not require authentication.', 'freedomtranslate-wp'); ?></p>
                         </td>
                     </tr>
 
                     <tr valign="top" class="ft-ollama-only">
                         <th scope="row"><label for="freedomtranslate_ollama_model">Ollama Model (LLM)</label></th>
                         <td>
-                            <input type="text" id="freedomtranslate_ollama_model" name="freedomtranslate_ollama_model" value="<?php echo esc_attr(get_option('freedomtranslate_ollama_model', 'gemma4-translate')); ?>" class="regular-text">
+                            <input type="text" id="freedomtranslate_ollama_model" name="freedomtranslate_ollama_model" value="<?php echo esc_attr(get_option('freedomtranslate_ollama_model', '')); ?>" placeholder="e.g., llama3.2, qwen2.5, mistral" class="regular-text">
                         </td>
                     </tr>
                     <tr valign="top" class="ft-ollama-only">
@@ -4477,10 +4558,10 @@ function freedomtranslate_settings_page() {
                     </tr>
 
                     <tr valign="top" class="ft-openai-only">
-                        <th scope="row"><label for="freedomtranslate_openai_model"><?php esc_html_e('OpenAI / MLX Model', 'freedomtranslate-wp'); ?></label></th>
+                        <th scope="row"><label for="freedomtranslate_openai_model"><?php esc_html_e('OpenAI / Compatible Model', 'freedomtranslate-wp'); ?></label></th>
                         <td>
-                            <input type="text" id="freedomtranslate_openai_model" name="freedomtranslate_openai_model" value="<?php echo esc_attr(get_option(FREEDOMTRANSLATE_OPENAI_MODEL_OPTION, 'mlx-community/gemma-4-12B-it-4bit')); ?>" class="regular-text">
-                            <p class="description"><?php esc_html_e('Examples: mlx-community/gemma-4-12B-it-4bit, gpt-4o-mini, or your local LM Studio/vLLM model ID.', 'freedomtranslate-wp'); ?></p>
+                            <input type="text" id="freedomtranslate_openai_model" name="freedomtranslate_openai_model" value="<?php echo esc_attr(get_option(FREEDOMTRANSLATE_OPENAI_MODEL_OPTION, '')); ?>" placeholder="e.g., gpt-4o-mini or local model ID" class="regular-text">
+                            <p class="description"><?php esc_html_e('Enter the exact model ID exposed by your OpenAI, MLX, LM Studio, or vLLM server.', 'freedomtranslate-wp'); ?></p>
                         </td>
                     </tr>
                     <tr valign="top" class="ft-openai-only">
@@ -4497,7 +4578,35 @@ function freedomtranslate_settings_page() {
                                 <input type="checkbox" name="freedomtranslate_openai_disable_think" value="1" <?php checked($openai_disable_think_val, '1'); ?>>
                                 <strong>Send <code>"chat_template_kwargs": {"enable_thinking": false}</code></strong>
                             </label>
-                            <p class="description"><?php esc_html_e('Recommended for MLX-LM / vLLM reasoning models (e.g., Gemma 4, Qwen 3). Automatically skipped if the URL points to api.openai.com.', 'freedomtranslate-wp'); ?></p>
+                            <p class="description"><?php esc_html_e('Recommended for local reasoning models on MLX / vLLM. Automatically skipped if the URL points to api.openai.com.', 'freedomtranslate-wp'); ?></p>
+                        </td>
+                    </tr>
+                    <tr valign="top" class="ft-openai-only">
+                        <th scope="row"><label for="freedomtranslate_openai_repetition_penalty"><?php esc_html_e('Repetition Penalty (Local MLX / vLLM)', 'freedomtranslate-wp'); ?></label></th>
+                        <td>
+                            <input type="number" id="freedomtranslate_openai_repetition_penalty" name="freedomtranslate_openai_repetition_penalty" value="<?php echo esc_attr(get_option(FREEDOMTRANSLATE_OPENAI_REP_PENALTY_OPTION, '')); ?>" placeholder="1.15" min="0" max="5" step="0.05" class="small-text">
+                            <p class="description"><?php esc_html_e('Optional (recommended: 1.1 - 1.15 for local models to prevent repetition loops). Leave empty to omit. Skipped on api.openai.com.', 'freedomtranslate-wp'); ?></p>
+                        </td>
+                    </tr>
+                    <tr valign="top" class="ft-openai-only">
+                        <th scope="row"><label for="freedomtranslate_openai_repetition_context_size"><?php esc_html_e('Repetition Context Size', 'freedomtranslate-wp'); ?></label></th>
+                        <td>
+                            <input type="number" id="freedomtranslate_openai_repetition_context_size" name="freedomtranslate_openai_repetition_context_size" value="<?php echo esc_attr(get_option(FREEDOMTRANSLATE_OPENAI_REP_CTX_OPTION, '')); ?>" placeholder="64" min="1" max="4096" step="1" class="small-text">
+                            <p class="description"><?php esc_html_e('Optional number of recent tokens checked by Repetition Penalty (e.g., 64). Leave empty to use server default.', 'freedomtranslate-wp'); ?></p>
+                        </td>
+                    </tr>
+                    <tr valign="top" class="ft-openai-only">
+                        <th scope="row"><label for="freedomtranslate_openai_frequency_penalty"><?php esc_html_e('Frequency Penalty', 'freedomtranslate-wp'); ?></label></th>
+                        <td>
+                            <input type="number" id="freedomtranslate_openai_frequency_penalty" name="freedomtranslate_openai_frequency_penalty" value="<?php echo esc_attr(get_option(FREEDOMTRANSLATE_OPENAI_FREQ_PENALTY_OPTION, '')); ?>" placeholder="0.2" min="-2" max="2" step="0.05" class="small-text">
+                            <p class="description"><?php esc_html_e('Optional standard OpenAI parameter (-2.0 to 2.0, e.g., 0.2) to discourage repetitive tokens. Leave empty to omit.', 'freedomtranslate-wp'); ?></p>
+                        </td>
+                    </tr>
+                    <tr valign="top" class="ft-openai-only">
+                        <th scope="row"><label for="freedomtranslate_openai_stop_sequences"><?php esc_html_e('Stop Sequences', 'freedomtranslate-wp'); ?></label></th>
+                        <td>
+                            <textarea id="freedomtranslate_openai_stop_sequences" name="freedomtranslate_openai_stop_sequences" rows="2" class="regular-text" placeholder="One stop sequence per line"><?php echo esc_textarea((string) get_option(FREEDOMTRANSLATE_OPENAI_STOP_OPTION, '')); ?></textarea>
+                            <p class="description"><?php esc_html_e('Optional stop strings (one per line) to halt generation immediately if emitted. Leave empty to omit.', 'freedomtranslate-wp'); ?></p>
                         </td>
                     </tr>
                 </table>
@@ -4575,7 +4684,7 @@ function freedomtranslate_settings_page() {
                         <tr class="ft-processing-limit">
                             <th scope="row"><label for="freedomtranslate_chunk_size"><?php esc_html_e('HTML Chunk Size', 'freedomtranslate-wp'); ?></label></th>
                             <td>
-                                <?php $current_chunk = get_option(FREEDOMTRANSLATE_CHUNK_SIZE_OPTION, 500); ?>
+                               <?php $current_chunk = get_option(FREEDOMTRANSLATE_CHUNK_SIZE_OPTION, 500); ?>
                                 <input type="number" id="freedomtranslate_chunk_size" name="freedomtranslate_chunk_size" value="<?php echo esc_attr($current_chunk); ?>" min="100" max="6000" step="100" style="width: 80px;">
                                 <p class="description"><?php esc_html_e('Maximum characters per translation block. Increase this (e.g., 1000-1500) for complex page builders to preserve HTML layout. Lower it (400-500) if the AI server goes into Timeout. Max: 6000', 'freedomtranslate-wp'); ?></p>
                             </td>
