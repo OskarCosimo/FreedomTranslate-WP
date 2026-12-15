@@ -1553,10 +1553,16 @@ function freedomtranslate_translate_libre($text, $source, $target, $format = 'te
 
 function freedomtranslate_clean_ollama_translation($text) {
     $text = (string) $text;
+    
     $text = preg_replace('/<(?:think|thinking|thought)>.*?<\/(?:think|thinking|thought)>/is', '', $text) ?? $text;
     $text = preg_replace('/<(?:think|thinking|thought)>[\s\S]*$/i', '', $text) ?? $text;
-    $text = preg_replace('/<\|channel>thought[\s\S]*?<channel\|>/i', '', $text) ?? $text;
-    $text = preg_replace('/<\|channel>thought[\s\S]*$/i', '', $text) ?? $text;
+    
+    $text = preg_replace('/<\|channel>[\s\S]*?<channel\|>/i', '', $text) ?? $text;
+
+    $text = preg_replace('/<\|channel>[^<]*/i', '', $text) ?? $text;
+    $text = preg_replace('/<\|channel>/i', '', $text) ?? $text;
+    $text = preg_replace('/<channel\|>/i', '', $text) ?? $text;
+    
     $text = trim($text);
 
     $text = preg_replace('/^(Text:\s*|Testo:\s*|HTML:\s*)/i', '', $text) ?? $text;
