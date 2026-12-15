@@ -2,7 +2,7 @@
 /*
 Plugin Name: FreedomTranslate WP
 Description: Translate with AI or remote URL with API + custom database cache, role-based credits system, and static strings manager.
-Version: 2.5.0
+Version: 2.5.1
 Author: thefreedom
 Text Domain: freedomtranslate-wp
 Requires at least: 5.8
@@ -14,7 +14,7 @@ License URI: https://www.gnu.org/licenses/gpl-3.0.html
 defined('ABSPATH') or die('No script kiddies please!');
 
 // Plugin constants
-define('FREEDOMTRANSLATE_VERSION',                      '2.5.0');
+define('FREEDOMTRANSLATE_VERSION',                      '2.5.1');
 define('FREEDOMTRANSLATE_CACHE_GROUP',                  'freedomtranslate_cache');
 define('FREEDOMTRANSLATE_API_URL_OPTION',               'freedomtranslate_api_url');
 define('FREEDOMTRANSLATE_API_URL_DEFAULT',              'http://localhost:5000/translate');
@@ -1546,6 +1546,8 @@ function freedomtranslate_translate_libre($text, $source, $target, $format = 'te
 function freedomtranslate_clean_ollama_translation($text) {
     $text = (string) $text;
     $text = preg_replace('/<think(?:ing)?>.*?<\/think(?:ing)?>/is', '', $text) ?? $text;
+    $text = preg_replace('/<\|channel>thought[\s\S]*?<channel\|>/i', '', $text) ?? $text;
+    $text = preg_replace('/<\|channel>thought[\s\S]*$/i', '', $text) ?? $text;
     $text = trim($text);
 
     $text = preg_replace('/^(Text:\s*|Testo:\s*|HTML:\s*)/i', '', $text) ?? $text;
@@ -1704,14 +1706,16 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
     $max_tokens     = max($configured_max, min(16384, $actual_len + 1000));
 
     $payload = [
-        'model'       => $model_name,
-        'messages'    => [
+        'model'             => $model_name,
+        'messages'          => [
             ['role' => 'user', 'content' => $prompt],
         ],
-        'stream'      => false,
-        'temperature' => $temperature,
-        'top_p'       => 0.9,
-        'max_tokens'  => $max_tokens,
+        'stream'            => false,
+        'temperature'       => $temperature,
+        'top_p'             => 0.9,
+        'frequency_penalty' => 0.3,
+        'presence_penalty'  => 0.2,
+        'max_tokens'        => $max_tokens,
     ];
 
     // Send chat_template_kwargs for local MLX-LM/vLLM servers, but omit on official api.openai.com to prevent 400 errors
@@ -2318,21 +2322,40 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
         $max_retries      = 3;
         $retry_count      = 0;
 
+        $plain_check = preg_replace('/\[\[FT[^\]]+\]\]|\[PH_[^\]]+\]/', '', $protected_chunk) ?? $protected_chunk;
+        if (trim(wp_strip_all_tags($plain_check)) === '') {
+            $chunk_hash = $hash_key . '_chunk_' . $done_chunks;
+            freedomtranslate_set_cache($chunk_hash, $chunk_source, $post_id, $user_lang, DAY_IN_SECONDS * 2, 'chunk_temp');
+            $done_chunks++;
+            freedomtranslate_update_progress($hash_key, $post_id, $user_lang, $done_chunks, 'processing', $total_chunks);
+            continue;
+        }
+
         while ($retry_count < $max_retries) {
             $temp             = ($retry_count === 0) ? 0.1 : 0.25;
             $translated_chunk = freedomtranslate_do_api_translation($protected_chunk, $site_lang, $user_lang, 'html', $hash_key, $temp);
 
             if (!is_wp_error($translated_chunk)) {
+                $raw_out   = (string) $translated_chunk;
                 $clean_src = preg_replace('/\[\[FT[^\]]+\]\]|\[PH_[^\]]+\]/', '', $protected_chunk) ?? $protected_chunk;
-                $clean_out = preg_replace('/\[\[FT[^\]]+\]\]|\[PH_[^\]]+\]/', '', (string) $translated_chunk) ?? (string) $translated_chunk;
+                $clean_out = preg_replace('/\[\[FT[^\]]+\]\]|\[PH_[^\]]+\]/', '', $raw_out) ?? $raw_out;
                 $plain_src = trim(wp_strip_all_tags($clean_src));
                 $plain_out = trim(wp_strip_all_tags($clean_out));
                 $plain_len = function_exists('mb_strlen') ? mb_strlen($plain_src, 'UTF-8') : strlen($plain_src);
 
-                if ($site_lang !== $user_lang && $plain_len > 40 && $plain_src === $plain_out && $retry_count < ($max_retries - 1)) {
-                    $retry_count++;
-                    sleep(2);
-                    continue;
+                $has_channel_leak = (stripos($raw_out, '<|channel') !== false);
+                $is_empty_output  = ($plain_out === '');
+                $is_untranslated  = ($site_lang !== $user_lang && $plain_len > 40 && $plain_src === $plain_out);
+
+                if ($has_channel_leak || $is_empty_output || $is_untranslated) {
+                    if ($retry_count < ($max_retries - 1)) {
+                        $retry_count++;
+                        sleep(2);
+                        continue;
+                    }
+                    if ($has_channel_leak || $is_empty_output) {
+                        $translated_chunk = new WP_Error('invalid_ai_output', 'AI returned thinking tokens or empty translation');
+                    }
                 }
                 break;
             }
