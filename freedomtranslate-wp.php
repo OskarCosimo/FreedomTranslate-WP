@@ -2,7 +2,7 @@
 /*
 Plugin Name: FreedomTranslate WP
 Description: Translate with AI or remote URL with API + custom database cache, role-based credits system, and static strings manager.
-Version: 2.5.3
+Version: 2.5.4
 Author: thefreedom
 Text Domain: freedomtranslate-wp
 Requires at least: 5.8
@@ -14,7 +14,7 @@ License URI: https://www.gnu.org/licenses/gpl-3.0.html
 defined('ABSPATH') or die('No script kiddies please!');
 
 // Plugin constants
-define('FREEDOMTRANSLATE_VERSION',                      '2.5.3');
+define('FREEDOMTRANSLATE_VERSION',                      '2.5.4');
 define('FREEDOMTRANSLATE_CACHE_GROUP',                  'freedomtranslate_cache');
 define('FREEDOMTRANSLATE_API_URL_OPTION',               'freedomtranslate_api_url');
 define('FREEDOMTRANSLATE_API_URL_DEFAULT',              'http://localhost:5000/translate');
@@ -2417,14 +2417,36 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
                 $is_untranslated = ($site_lang !== $user_lang && $plain_len > 40 && $plain_src === $plain_out);
 
                 if ($has_think_leak || $is_empty_output || $has_rep_loop || $is_untranslated) {
+                    if ($has_think_leak && !$is_empty_output) {
+                        $cleaned_raw = freedomtranslate_clean_ollama_translation($raw_out);
+                        $c_out = preg_replace('/\[\[FT[^\]]+\]\]|\[PH_[^\]]+\]/', '', $cleaned_raw) ?? $cleaned_raw;
+                        if (trim(wp_strip_all_tags($c_out)) !== '') {
+                            $translated_chunk = $cleaned_raw;
+                            break;
+                        }
+                    }
+
+                    $reason = [];
+                    if ($has_think_leak)  $reason[] = 'THINKING_LEAK';
+                    if ($is_empty_output) $reason[] = 'EMPTY_OUTPUT';
+                    if ($has_rep_loop)    $reason[] = 'REPETITION_LOOP';
+                    if ($is_untranslated) $reason[] = 'UNTRANSLATED_MATCH';
+
                     if ($retry_count < ($max_retries - 1)) {
                         $retry_count++;
                         sleep(2);
                         continue;
                     }
-                    if ($has_think_leak || $is_empty_output || $has_rep_loop) {
-                        $translated_chunk = new WP_Error('invalid_ai_output', 'AI returned thinking tokens, repetition loop, or empty translation');
-                    }
+
+                    set_transient('ft_debug_err_' . $hash_key, [
+                        'chunk'   => $done_chunks,
+                        'reasons' => implode(', ', $reason),
+                        'src'     => $protected_chunk,
+                        'ai_raw'  => $raw_out,
+                        'time'    => current_time('mysql'),
+                    ], DAY_IN_SECONDS);
+
+                    $translated_chunk = new WP_Error('invalid_ai_output', 'Rejected: ' . implode(', ', $reason));
                 }
                 break;
             }
@@ -2436,6 +2458,16 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
         }
 
         if (is_wp_error($translated_chunk)) {
+            if (!get_transient('ft_debug_err_' . $hash_key)) {
+                set_transient('ft_debug_err_' . $hash_key, [
+                    'chunk'   => $done_chunks,
+                    'reasons' => $translated_chunk->get_error_message(),
+                    'src'     => $protected_chunk,
+                    'ai_raw'  => 'N/A (WP_Error)',
+                    'time'    => current_time('mysql'),
+                ], DAY_IN_SECONDS);
+            }
+
             freedomtranslate_update_progress($hash_key, $post_id, $user_lang, $done_chunks, 'timeout', $total_chunks);
             return;
         }
@@ -3181,7 +3213,19 @@ class FreedomTranslate_Queue_Table extends WP_List_Table {
                     $status_label = 'ZOMBIE CRON';
                 }
 
-                $html = '<div style="margin-bottom: 5px;" id="ft_status_wrap_' . esc_attr($safe_id) . '"><span id="ft_status_badge_' . esc_attr($safe_id) . '" style="background: ' . esc_attr($bg_color) . '; color: #fff; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: bold;">' . esc_html($status_label) . '</span></div>';
+$html = '<div style="margin-bottom: 5px;" id="ft_status_wrap_' . esc_attr($safe_id) . '"><span id="ft_status_badge_' . esc_attr($safe_id) . '" style="background: ' . esc_attr($bg_color) . '; color: #fff; padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: bold;">' . esc_html($status_label) . '</span></div>';
+
+$debug_data = get_transient('ft_debug_err_' . $item['hash_key']);
+if ($debug_data && is_array($debug_data)) {
+    $diag = sprintf(
+        "CHUNK: %d\nMOTIVO: %s\n\n--- TESTO INVIATO ALL'AI ---\n%s\n\n--- RISPOSTA DELL'AI ---\n%s",
+        $debug_data['chunk'],
+        $debug_data['reasons'],
+        $debug_data['src'],
+        $debug_data['ai_raw']
+    );
+    $html .= '<div style="margin-top:4px;"><a href="#" onclick="alert(' . esc_js(wp_json_encode($diag)) . '); return false;" style="color:#d63638; font-weight:bold; font-size:11px;">🔍 Mostra Dettagli Errore</a></div>';
+}
 
                 if (in_array($item['status'], ['pending', 'processing', 'timeout', 'paused'], true)) {
                     $percent      = 0;
@@ -5916,6 +5960,7 @@ add_action('wp_ajax_freedomtranslate_queue_start', function() {
     }
 
     delete_transient('freedomtranslate_pause_' . $hash_key);
+    delete_transient('ft_debug_err_' . $hash_key);
     delete_option('freedomtranslate_last_panic_time');
 
     $wpdb->update($table, ['status' => 'pending'], ['hash_key' => $hash_key]);
