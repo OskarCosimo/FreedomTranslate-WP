@@ -2,7 +2,7 @@
 /*
 Plugin Name: FreedomTranslate WP
 Description: Translate with AI or remote URL with API + custom database cache, role-based credits system, and static strings manager.
-Version: 2.5.1
+Version: 2.5.2
 Author: thefreedom
 Text Domain: freedomtranslate-wp
 Requires at least: 5.8
@@ -14,7 +14,7 @@ License URI: https://www.gnu.org/licenses/gpl-3.0.html
 defined('ABSPATH') or die('No script kiddies please!');
 
 // Plugin constants
-define('FREEDOMTRANSLATE_VERSION',                      '2.5.1');
+define('FREEDOMTRANSLATE_VERSION',                      '2.5.2');
 define('FREEDOMTRANSLATE_CACHE_GROUP',                  'freedomtranslate_cache');
 define('FREEDOMTRANSLATE_API_URL_OPTION',               'freedomtranslate_api_url');
 define('FREEDOMTRANSLATE_API_URL_DEFAULT',              'http://localhost:5000/translate');
@@ -1669,6 +1669,11 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
     $model_name = get_option(FREEDOMTRANSLATE_OPENAI_MODEL_OPTION, 'mlx-community/gemma-4-12B-it-4bit');
     $timeout    = (int) get_option('freedomtranslate_api_timeout', 120);
 
+    $parsed_host        = wp_parse_url($api_url, PHP_URL_HOST);
+    $is_official_openai = ($parsed_host && strcasecmp($parsed_host, 'api.openai.com') === 0);
+    $disable_think      = (get_option(FREEDOMTRANSLATE_OPENAI_DISABLE_THINK_OPTION, '1') === '1');
+    $is_gemma           = (stripos($model_name, 'gemma') !== false);
+
     $lang_map = [
         'ar' => 'Arabic',     'az' => 'Azerbaijani', 'bg' => 'Bulgarian',  'zh' => 'Chinese',
         'cs' => 'Czech',      'da' => 'Danish',      'nl' => 'Dutch',      'en' => 'English',
@@ -1683,9 +1688,14 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
     $full_source = isset($lang_map[strtolower($source)]) ? $lang_map[strtolower($source)] : $source;
     $full_target = isset($lang_map[strtolower($target)]) ? $lang_map[strtolower($target)] : $target;
 
+    if (!$is_official_openai && $disable_think) {
+        $think_instruction = "/no_think\nYou are a direct translation engine. DO NOT THINK. DO NOT USE THINK TAGS.\n";
+    } else {
+        $think_instruction = "You are a professional translation engine.\n";
+    }
+
     if ($format === 'html') {
-        $prompt = "/no_think\n" .
-                  "You are a direct translation engine. DO NOT THINK. DO NOT USE THINK TAGS.\n" .
+        $prompt = $think_instruction .
                   "Translate ALL visible text (including quoted text and text inside <em>, <strong>, <a>) in the following HTML from {$full_source} to {$full_target}.\n" .
                   "CRITICAL RULES:\n" .
                   "- Translate 100% of the {$full_source} prose into {$full_target}. NEVER return untranslated {$full_source} sentences.\n" .
@@ -1694,8 +1704,7 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
                   "- Return ONLY the translated HTML.\n\n" .
                   "HTML to translate:\n{$text}";
     } else {
-        $prompt = "/no_think\n" .
-                  "You are a direct translation engine. DO NOT THINK. DO NOT USE THINK TAGS.\n" .
+        $prompt = $think_instruction .
                   "Translate from {$full_source} to {$full_target}.\n" .
                   "CRITICAL RULE: Provide ONLY the translated {$full_target} text. NO explanations. NO introductions.\n\n" .
                   "Text to translate:\n{$text}";
@@ -1706,23 +1715,22 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
     $max_tokens     = max($configured_max, min(16384, $actual_len + 1000));
 
     $payload = [
-        'model'             => $model_name,
-        'messages'          => [
+        'model'       => $model_name,
+        'messages'    => [
             ['role' => 'user', 'content' => $prompt],
         ],
-        'stream'            => false,
-        'temperature'       => $temperature,
-        'top_p'             => 0.9,
-        'frequency_penalty' => 0.3,
-        'presence_penalty'  => 0.2,
-        'max_tokens'        => $max_tokens,
+        'stream'      => false,
+        'temperature' => $temperature,
+        'top_p'       => 0.9,
+        'max_tokens'  => $max_tokens,
     ];
 
     // Send chat_template_kwargs for local MLX-LM/vLLM servers, but omit on official api.openai.com to prevent 400 errors
-    $parsed_host        = wp_parse_url($api_url, PHP_URL_HOST);
-    $is_official_openai = ($parsed_host && strcasecmp($parsed_host, 'api.openai.com') === 0);
-    if (!$is_official_openai && get_option(FREEDOMTRANSLATE_OPENAI_DISABLE_THINK_OPTION, '1') === '1') {
+    if (!$is_official_openai && $disable_think) {
         $payload['chat_template_kwargs'] = ['enable_thinking' => false];
+        if ($is_gemma) {
+            $payload['stop'] = ['<|channel>thought'];
+        }
     }
 
     $headers = ['Content-Type' => 'application/json'];
