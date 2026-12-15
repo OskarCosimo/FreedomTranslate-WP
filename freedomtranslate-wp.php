@@ -3218,13 +3218,13 @@ $html = '<div style="margin-bottom: 5px;" id="ft_status_wrap_' . esc_attr($safe_
 $debug_data = get_transient('ft_debug_err_' . $item['hash_key']);
 if ($debug_data && is_array($debug_data)) {
     $diag = sprintf(
-        "CHUNK: %d\nMOTIVO: %s\n\n--- TESTO INVIATO ALL'AI ---\n%s\n\n--- RISPOSTA DELL'AI ---\n%s",
+        "CHUNK: %d\nMOTIVO: %s\n\n--- TEXT SENT TO THE AI ---\n%s\n\n--- REPLY OF THE AI ---\n%s",
         $debug_data['chunk'],
         $debug_data['reasons'],
         $debug_data['src'],
         $debug_data['ai_raw']
     );
-    $html .= '<div style="margin-top:4px;"><a href="#" onclick="alert(' . esc_js(wp_json_encode($diag)) . '); return false;" style="color:#d63638; font-weight:bold; font-size:11px;">🔍 Mostra Dettagli Errore</a></div>';
+    $html .= '<div style="margin-top:4px;"><a href="#" onclick="alert(' . esc_js(wp_json_encode($diag)) . '); return false;" style="color:#d63638; font-weight:bold; font-size:11px;">🔍 Show error details</a></div>';
 }
 
                 if (in_array($item['status'], ['pending', 'processing', 'timeout', 'paused'], true)) {
