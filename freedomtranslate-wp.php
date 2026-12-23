@@ -527,13 +527,9 @@ function freedomtranslate_get_eta_info($hash_key, $done_chunks, $total_chunks, $
         $parts = [
             '~' . $avg_label,
             sprintf(
-                /* translators: %s: estimated remaining duration */
-                __('ETA: ~%s', 'freedomtranslate-wp'),
-                freedomtranslate_format_duration($eta_sec)
-            ),
-            sprintf(
-                /* translators: %s: estimated total duration */
-                __('Total: ~%s', 'freedomtranslate-wp'),
+                /* translators: 1: estimated remaining duration, 2: estimated total duration */
+                __('~%1$s left (of ~%2$s)', 'freedomtranslate-wp'),
+                freedomtranslate_format_duration($eta_sec),
                 freedomtranslate_format_duration($total_sec)
             ),
         ];
