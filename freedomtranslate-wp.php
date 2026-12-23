@@ -2,7 +2,7 @@
 /*
 Plugin Name: FreedomTranslate WP
 Description: Translate with AI or remote URL with API + custom database cache, role-based credits system, and static strings manager.
-Version: 2.5.5
+Version: 2.5.6
 Author: thefreedom
 Text Domain: freedomtranslate-wp
 Requires at least: 5.8
@@ -14,7 +14,7 @@ License URI: https://www.gnu.org/licenses/gpl-3.0.html
 defined('ABSPATH') or die('No script kiddies please!');
 
 // Plugin constants
-define('FREEDOMTRANSLATE_VERSION',                      '2.5.5');
+define('FREEDOMTRANSLATE_VERSION',                      '2.5.6');
 define('FREEDOMTRANSLATE_CACHE_GROUP',                  'freedomtranslate_cache');
 define('FREEDOMTRANSLATE_API_URL_OPTION',               'freedomtranslate_api_url');
 define('FREEDOMTRANSLATE_API_URL_DEFAULT',              'http://localhost:5000/translate');
@@ -518,28 +518,48 @@ function freedomtranslate_get_eta_info($hash_key, $done_chunks, $total_chunks, $
     $eta_sec          = (int) round($avg * $remaining_chunks);
     $total_sec        = (int) round($avg * $total_chunks);
 
-    $avg_label = number_format($avg, 1, '.', '') . 's/chunk';
+    $avg_label = sprintf(
+        /* translators: %s: average seconds per chunk */
+        __('%ss/chunk', 'freedomtranslate-wp'),
+        number_format($avg, 1, '.', '')
+    );
     if ($status === 'processing' || $status === 'pending' || $status === 'paused' || $status === 'timeout') {
         $parts = [
             '~' . $avg_label,
-            'ETA: ~' . freedomtranslate_format_duration($eta_sec),
-            'Total: ~' . freedomtranslate_format_duration($total_sec),
+            sprintf(
+                /* translators: %s: estimated remaining duration */
+                __('ETA: ~%s', 'freedomtranslate-wp'),
+                freedomtranslate_format_duration($eta_sec)
+            ),
+            sprintf(
+                /* translators: %s: estimated total duration */
+                __('Total: ~%s', 'freedomtranslate-wp'),
+                freedomtranslate_format_duration($total_sec)
+            ),
         ];
         if (!empty($data['tokens'])) {
-            $tok_part = (int) $data['tokens'] . ' tok';
+            $tok_part = sprintf(
+                /* translators: %d: generated token count */
+                __('%d tok', 'freedomtranslate-wp'),
+                (int) $data['tokens']
+            );
             if (!empty($data['tok_s'])) {
                 $tok_part .= ' (' . number_format((float) $data['tok_s'], 1, '.', '') . ' t/s)';
             }
             $parts[] = $tok_part;
         }
         if (!empty($data['retries'])) {
-            $parts[] = 'retries: ' . (int) $data['retries'];
+            $parts[] = sprintf(
+                /* translators: %d: retry count */
+                __('retries: %d', 'freedomtranslate-wp'),
+                (int) $data['retries']
+            );
         }
         if (!empty($data['thinking'])) {
-            $parts[] = 'THINKING!';
+            $parts[] = __('THINKING!', 'freedomtranslate-wp');
         }
         if (!empty($data['fallback'])) {
-            $parts[] = 'FALLBACK';
+            $parts[] = __('FALLBACK', 'freedomtranslate-wp');
         }
         $label = implode(' • ', $parts);
     } else {
@@ -1773,9 +1793,12 @@ function freedomtranslate_translate_libre($text, $source, $target, $format = 'te
 function freedomtranslate_clean_ollama_translation($text) {
     $text = (string) $text;
     
-    $text = preg_replace('/<(?:think|thinking|thought)>.*?<\/(?:think|thinking|thought)>/is', '', $text) ?? $text;
-    $text = preg_replace('/<(?:think|thinking|thought)>[\s\S]*$/i', '', $text) ?? $text;
-    
+    $text = preg_replace('/<(?:think|thinking|thought|reasoning)>.*?<\/(?:think|thinking|thought|reasoning)>/is', '', $text) ?? $text;
+    $text = preg_replace('/<(?:think|thinking|thought|reasoning)>[\s\S]*$/i', '', $text) ?? $text;
+
+    $text = preg_replace('/\[THINK\][\s\S]*?\[\/THINK\]/i', '', $text) ?? $text;
+    $text = preg_replace('/\[THINK\][\s\S]*$/i', '', $text) ?? $text;
+
     $text = preg_replace('/<\|channel>[\s\S]*?<channel\|>/i', '', $text) ?? $text;
 
     $text = preg_replace('/<\|channel>[^<]*/i', '', $text) ?? $text;
@@ -1881,7 +1904,26 @@ function freedomtranslate_translate_ollama($text, $source, $target, $format = 't
     $json = json_decode(wp_remote_retrieve_body($response), true);
 
     if (isset($json['response'])) {
-        return freedomtranslate_clean_ollama_translation($json['response']);
+        $raw_response  = (string) $json['response'];
+        $eval_count    = isset($json['eval_count']) ? (int) $json['eval_count'] : 0;
+        $eval_duration = isset($json['eval_duration']) ? (float) $json['eval_duration'] : 0.0;
+        $tok_s         = ($eval_count > 0 && $eval_duration > 0) ? round($eval_count / ($eval_duration / 1e9), 1) : 0.0;
+        $has_reasoning = (
+            (isset($json['thinking']) && trim((string) $json['thinking']) !== '') ||
+            stripos($raw_response, '<think') !== false ||
+            stripos($raw_response, '<reasoning') !== false ||
+            stripos($raw_response, '[THINK') !== false ||
+            stripos($raw_response, '<|channel') !== false
+        );
+
+        $GLOBALS['freedomtranslate_last_api_meta'] = [
+            'tokens'   => $eval_count,
+            'tok_s'    => $tok_s,
+            'thinking' => $has_reasoning,
+            'fallback' => false,
+        ];
+
+        return freedomtranslate_clean_ollama_translation($raw_response);
     }
 
     return new WP_Error('apierror', 'Missing response from Ollama API');
@@ -1954,25 +1996,32 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
                   "Text to translate:\n{$text}";
     }
 
-    $configured_max = max(64, (int) get_option(FREEDOMTRANSLATE_OPENAI_MAX_TOKENS_OPTION, 4096));
-    $actual_len     = function_exists('mb_strlen') ? mb_strlen($text, 'UTF-8') : strlen($text);
-    $max_tokens     = min($configured_max, max(512, (int) ceil($actual_len * 1.5) + 256));
+    $configured_max      = max(64, (int) get_option(FREEDOMTRANSLATE_OPENAI_MAX_TOKENS_OPTION, 4096));
+    $actual_len          = function_exists('mb_strlen') ? mb_strlen($text, 'UTF-8') : strlen($text);
+    $max_tokens          = min($configured_max, max(512, (int) ceil($actual_len * 1.5) + 256));
+    $is_openai_reasoning = ($is_official_openai && preg_match('/^(?:o[134]|gpt-5)/i', $model_name) === 1);
 
     $base_payload = [
-        'model'       => $model_name,
-        'messages'    => [
+        'model'    => $model_name,
+        'messages' => [
             ['role' => 'user', 'content' => $prompt],
         ],
-        'stream'      => false,
-        'temperature' => $temperature,
-        'top_p'       => 0.9,
-        'max_tokens'  => $max_tokens,
+        'stream'   => false,
     ];
+
+    if ($is_openai_reasoning) {
+        // Official OpenAI reasoning models require max_completion_tokens and reject temperature/top_p
+        $base_payload['max_completion_tokens'] = $max_tokens;
+    } else {
+        $base_payload['temperature'] = $temperature;
+        $base_payload['top_p']       = 0.9;
+        $base_payload['max_tokens']  = $max_tokens;
+    }
 
     $payload = $base_payload;
 
     $freq_penalty = get_option(FREEDOMTRANSLATE_OPENAI_FREQ_PENALTY_OPTION, '');
-    if ($freq_penalty !== '' && is_numeric($freq_penalty)) {
+    if (!$is_openai_reasoning && $freq_penalty !== '' && is_numeric($freq_penalty)) {
         $payload['frequency_penalty'] = (float) $freq_penalty;
     }
 
@@ -2073,6 +2122,8 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
             (isset($message['reasoning_content']) && trim((string) $message['reasoning_content']) !== '') ||
             (isset($message['reasoning']) && trim((string) $message['reasoning']) !== '') ||
             stripos($raw_content, '<think') !== false ||
+            stripos($raw_content, '<reasoning') !== false ||
+            stripos($raw_content, '[THINK') !== false ||
             stripos($raw_content, '<|channel') !== false
         );
 
@@ -3598,14 +3649,17 @@ $html = '<div style="margin-bottom: 5px;" id="ft_status_wrap_' . esc_attr($safe_
 $debug_data = get_transient('ft_debug_err_' . $item['hash_key']);
 if ($debug_data && is_array($debug_data)) {
     $diag = sprintf(
-        "CHUNK: %d\nREASON: %s\n\n--- TEXT SENT TO THE AI ---\n%s\n\n--- REPLY OF THE AI ---\n%s",
+        "%s: %d\n%s: %s\n\n--- %s ---\n%s\n\n--- %s ---\n%s",
+        __('CHUNK', 'freedomtranslate-wp'),
         (int) $debug_data['chunk'],
+        __('REASON', 'freedomtranslate-wp'),
         (string) $debug_data['reasons'],
+        __('TEXT SENT TO THE AI', 'freedomtranslate-wp'),
         (string) $debug_data['src'],
+        __('REPLY OF THE AI', 'freedomtranslate-wp'),
         (string) $debug_data['ai_raw']
     );
-    // Store raw diagnostic text in a properly escaped data attribute so quotes/newlines/HTML never break onclick JS
-    $html .= '<div style="margin-top:4px;"><a href="#" data-diag="' . esc_attr($diag) . '" onclick="alert(this.getAttribute(\'data-diag\')); return false;" style="color:#d63638; font-weight:bold; font-size:11px;">🔍 Show error details</a></div>';
+    $html .= '<div style="margin-top:4px;"><a href="#" class="ft-show-err-details" data-diag="' . esc_attr($diag) . '" style="color:#d63638; font-weight:bold; font-size:11px;">' . esc_html__('Show error details', 'freedomtranslate-wp') . '</a></div>';
 }
 
                 if (in_array($item['status'], ['pending', 'processing', 'timeout', 'paused'], true)) {
@@ -4214,6 +4268,8 @@ add_action('admin_init', function() {
 
             $job = $wpdb->get_row($wpdb->prepare("SELECT post_id, target_lang FROM {$table} WHERE hash_key = %s", $hash_key));
             if ($job && ($is_admin || current_user_can('edit_post', (int) $job->post_id))) {
+                delete_transient('ft_debug_err_' . $hash_key);
+                delete_transient('ft_eta_' . $hash_key);
                 $wpdb->query($wpdb->prepare("DELETE FROM {$table} WHERE hash_key LIKE %s", $wpdb->esc_like($hash_key . '_chunk_') . '%'));
                 $wpdb->delete($table, ['hash_key' => $hash_key]);
                 freedomtranslate_remove_crons_by_hash($hash_key);
@@ -4334,6 +4390,8 @@ add_action('admin_init', function() {
             if (!empty($allowed_hs)) {
                 freedomtranslate_cancel_remote_job($allowed_hs);
                 foreach ($allowed_hs as $h) {
+                    delete_transient('ft_debug_err_' . $h);
+                    delete_transient('ft_eta_' . $h);
                     $wpdb->query($wpdb->prepare("DELETE FROM {$table} WHERE hash_key LIKE %s", $wpdb->esc_like($h . '_chunk_') . '%'));
                     $wpdb->delete($table, ['hash_key' => $h]);
                 }
@@ -4766,6 +4824,7 @@ function freedomtranslate_settings_page() {
         }
         check_admin_referer('freedomtranslate_purge_cache', 'freedomtranslate_nonce_cache');
         $wpdb->query("TRUNCATE TABLE {$table}");
+        $wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s", $wpdb->esc_like('_transient_ft_eta_') . '%', $wpdb->esc_like('_transient_timeout_ft_eta_') . '%', $wpdb->esc_like('_transient_ft_debug_err_') . '%', $wpdb->esc_like('_transient_timeout_ft_debug_err_') . '%'));
         if (function_exists('wp_cache_flush_group')) {
             wp_cache_flush_group(FREEDOMTRANSLATE_CACHE_GROUP);
         } else {
@@ -4806,6 +4865,7 @@ function freedomtranslate_settings_page() {
 
         $wpdb->query($wpdb->prepare("DELETE FROM {$table} WHERE hash_key LIKE %s", '%' . $wpdb->esc_like('_chunk_') . '%'));
         $wpdb->query("DELETE FROM {$table} WHERE status IN ('pending', 'processing', 'timeout', 'paused')");
+        $wpdb->query($wpdb->prepare("DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s OR option_name LIKE %s", $wpdb->esc_like('_transient_ft_eta_') . '%', $wpdb->esc_like('_transient_timeout_ft_eta_') . '%', $wpdb->esc_like('_transient_ft_debug_err_') . '%', $wpdb->esc_like('_transient_timeout_ft_debug_err_') . '%'));
 
         echo '<div class="notice notice-success"><p>' . esc_html__('PANIC BUTTON ACTIVATED: All active background workers killed, queue cleared, and half-baked translations removed from the database.', 'freedomtranslate-wp') . '</p></div>';
     }
@@ -5114,7 +5174,7 @@ function freedomtranslate_settings_page() {
                             <td>
                                <?php $current_chunk = get_option(FREEDOMTRANSLATE_CHUNK_SIZE_OPTION, 500); ?>
                                 <input type="number" id="freedomtranslate_chunk_size" name="freedomtranslate_chunk_size" value="<?php echo esc_attr($current_chunk); ?>" min="100" max="6000" step="100" style="width: 80px;">
-                                <p class="description"><?php esc_html_e('Maximum characters per translation block. Increase this (e.g., 1000-1500) for complex page builders to preserve HTML layout. Lower it (400-500) if the AI server goes into Timeout. Max: 6000', 'freedomtranslate-wp'); ?></p>
+                                <p class="description"><?php esc_html_e('Maximum characters per translation block. Increase this (e.g., 1000-1500) for complex page builders to preserve HTML layout. Lower it (400-600) on shared hosting or if the AI server goes into Timeout. For very long posts, a real system cron is recommended. Max: 6000', 'freedomtranslate-wp'); ?></p>
                             </td>
                         </tr>
                         <tr class="ft-processing-limit">
@@ -5601,12 +5661,50 @@ function freedomtranslate_settings_page() {
                 echo '</form>';
             }
 
+            echo '<div id="ft_err_modal" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:100000;align-items:center;justify-content:center;padding:20px;">
+                    <div style="background:#fff;border-radius:6px;max-width:800px;width:100%;max-height:85vh;display:flex;flex-direction:column;box-shadow:0 8px 30px rgba(0,0,0,0.3);">
+                        <div style="display:flex;justify-content:space-between;align-items:center;padding:12px 16px;border-bottom:1px solid #ddd;">
+                            <strong>' . esc_html__('Translation Error Details', 'freedomtranslate-wp') . '</strong>
+                            <button type="button" id="ft_err_modal_close" class="button button-small">' . esc_html__('Close', 'freedomtranslate-wp') . '</button>
+                        </div>
+                        <div style="padding:12px 16px;overflow:auto;">
+                            <textarea id="ft_err_modal_text" readonly style="width:100%;height:55vh;font-family:monospace;font-size:12px;line-height:1.45;"></textarea>
+                        </div>
+                    </div>
+                  </div>';
+
             $queue_js = "
             document.addEventListener('DOMContentLoaded', function() {
                 var ajaxUrl = '" . esc_url(admin_url('admin-ajax.php')) . "';
                 var queueNonce = '" . esc_js($queue_ajax_nonce) . "';
+                var errModal = document.getElementById('ft_err_modal');
+                var errModalText = document.getElementById('ft_err_modal_text');
+                var errModalClose = document.getElementById('ft_err_modal_close');
+
+                if (errModal && errModalClose) {
+                    errModalClose.addEventListener('click', function() {
+                        errModal.style.display = 'none';
+                    });
+                    errModal.addEventListener('click', function(ev) {
+                        if (ev.target === errModal) {
+                            errModal.style.display = 'none';
+                        }
+                    });
+                }
 
                 document.body.addEventListener('click', function(e) {
+                    var errLink = e.target.closest('.ft-show-err-details');
+                    if (errLink) {
+                        e.preventDefault();
+                        var diagText = errLink.getAttribute('data-diag') || '';
+                        if (errModal && errModalText) {
+                            errModalText.value = diagText;
+                            errModal.style.display = 'flex';
+                        } else {
+                            alert(diagText);
+                        }
+                        return;
+                    }
                     if (e.target.classList.contains('ft-ajax-start') || e.target.classList.contains('ft-ajax-cancel') || e.target.classList.contains('ft-ajax-pause')) {
                         e.preventDefault();
                         var btn = e.target;
@@ -6233,13 +6331,13 @@ add_action('wp_ajax_freedomtranslate_queue_monitor_data', function() {
         $is_string = (strpos($job->hash_key, 'string_job_') === 0);
         $safe_id   = md5($job->hash_key);
 
-        $content_type = 'Body Content';
+        $content_type = 'BODY';
         if (strpos($job->hash_key, '_the_title') !== false) {
-            $content_type = 'Title';
+            $content_type = 'TITLE';
         } elseif (strpos($job->hash_key, '_the_excerpt') !== false) {
-            $content_type = 'Excerpt';
+            $content_type = 'EXCERPT';
         } elseif ($is_string) {
-            $content_type = 'Static String';
+            $content_type = 'STATIC STRING';
         }
 
         $eta_info = freedomtranslate_get_eta_info($job->hash_key, (int) $job->progress, (int) $job->total_chunks, $job->status);
