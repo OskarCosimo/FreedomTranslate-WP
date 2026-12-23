@@ -399,6 +399,139 @@ function freedomtranslate_set_cache($hash_key, $translation, $post_id, $target_l
 }
 
 /**
+ * Repair malformed HTML tag prefixes emitted by LLMs (e.g. '<strong>C</</strong>onti')
+ * that otherwise cause strip_tags() and wp_kses_post() to drop the rest of the document.
+ *
+ * @param string $html Raw HTML string returned by the translation engine.
+ * @return string Repaired HTML string.
+ */
+function freedomtranslate_repair_broken_llm_tags($html) {
+    $html = (string) $html;
+    // Remove stray closing/opening tag prefixes immediately before another HTML tag
+    $html = preg_replace('/<\/[a-zA-Z0-9]*\s*(?=<\/?[a-zA-Z!])/', '', $html) ?? $html;
+    $html = preg_replace('/<\s*(?=<\/?[a-zA-Z!])/', '', $html) ?? $html;
+    // Close opening tags with complete quoted attributes missing '>' before the next tag
+    $html = preg_replace('/(<[a-zA-Z][a-zA-Z0-9]*(?:\s+[a-zA-Z0-9_:-]+=(?:"[^"]*"|\'[^\']*\'))+)\s*(?=<\/?[a-zA-Z!])/i', '$1>', $html) ?? $html;
+    // Strip unclosed HTML comment openers so wp_kses_post() cannot eat trailing content
+    if (strpos($html, '<!--') !== false) {
+        $html = preg_replace('/<!--(?![\s\S]*?-->)/', '', $html) ?? $html;
+    }
+    // Strip dangling '<' or '</' left at the very end of the chunk
+    $html = preg_replace('/<\s*\/?\s*$/', '', $html) ?? $html;
+    return $html;
+}
+
+/**
+ * Format a duration in seconds into a concise human-readable string (e.g. '45s', '12m 30s', '1h 15m').
+ *
+ * @param int $seconds Duration in seconds.
+ * @return string Formatted duration.
+ */
+function freedomtranslate_format_duration($seconds) {
+    $seconds = max(0, (int) $seconds);
+    if ($seconds < 60) {
+        return $seconds . 's';
+    }
+    $minutes = intdiv($seconds, 60);
+    $rem_sec = $seconds % 60;
+    if ($minutes < 60) {
+        return $minutes . 'm ' . $rem_sec . 's';
+    }
+    $hours   = intdiv($minutes, 60);
+    $rem_min = $minutes % 60;
+    return $hours . 'h ' . $rem_min . 'm';
+}
+
+/**
+ * Record the elapsed translation time of a chunk using an exponential moving average (EMA)
+ * so slow cold-start first chunks do not distort the whole ETA.
+ *
+ * @param string $hash_key        Job hash key.
+ * @param float  $elapsed_seconds Elapsed time in seconds for the chunk.
+ */
+function freedomtranslate_record_chunk_timing($hash_key, $elapsed_seconds) {
+    $elapsed_seconds = (float) $elapsed_seconds;
+    if ($hash_key === '' || $elapsed_seconds <= 0.05) {
+        return;
+    }
+
+    $key     = 'ft_eta_' . $hash_key;
+    $current = get_transient($key);
+
+    if (!is_array($current) || empty($current['samples'])) {
+        $avg     = $elapsed_seconds;
+        $samples = 1;
+    } elseif ((int) $current['samples'] === 1) {
+        // Weight the second chunk more heavily to recover quickly from model cold-start latency
+        $avg     = ((float) $current['avg'] * 0.25) + ($elapsed_seconds * 0.75);
+        $samples = 2;
+    } else {
+        $avg     = ((float) $current['avg'] * 0.7) + ($elapsed_seconds * 0.3);
+        $samples = (int) $current['samples'] + 1;
+    }
+
+    set_transient($key, [
+        'avg'     => $avg,
+        'last'    => $elapsed_seconds,
+        'samples' => $samples,
+        'updated' => time(),
+    ], DAY_IN_SECONDS);
+}
+
+/**
+ * Build ETA and total estimated duration information for a queued/processing job.
+ *
+ * @param string $hash_key     Job hash key.
+ * @param int    $done_chunks  Completed chunks count.
+ * @param int    $total_chunks Total chunks count.
+ * @param string $status       Current job status.
+ * @return array{avg: float, eta_sec: int, total_sec: int, label: string}
+ */
+function freedomtranslate_get_eta_info($hash_key, $done_chunks, $total_chunks, $status) {
+    $empty = [
+        'avg'       => 0.0,
+        'eta_sec'   => 0,
+        'total_sec' => 0,
+        'label'     => '',
+    ];
+
+    $total_chunks = (int) $total_chunks;
+    $done_chunks  = (int) $done_chunks;
+    if ($hash_key === '' || $total_chunks <= 0) {
+        return $empty;
+    }
+
+    $data = get_transient('ft_eta_' . $hash_key);
+    if (!is_array($data) || empty($data['avg'])) {
+        return $empty;
+    }
+
+    $avg              = (float) $data['avg'];
+    $remaining_chunks = max(0, $total_chunks - $done_chunks);
+    $eta_sec          = (int) round($avg * $remaining_chunks);
+    $total_sec        = (int) round($avg * $total_chunks);
+
+    $avg_label = number_format($avg, 1, '.', '') . 's/chunk';
+    if ($status === 'processing' || $status === 'pending' || $status === 'paused' || $status === 'timeout') {
+        $label = sprintf(
+            '~%s • ETA: ~%s • Total: ~%s',
+            $avg_label,
+            freedomtranslate_format_duration($eta_sec),
+            freedomtranslate_format_duration($total_sec)
+        );
+    } else {
+        $label = '';
+    }
+
+    return [
+        'avg'       => $avg,
+        'eta_sec'   => $eta_sec,
+        'total_sec' => $total_sec,
+        'label'     => $label,
+    ];
+}
+
+/**
  * Sanitize translated HTML/title fragments before storing in the cache table to prevent Stored XSS.
  *
  * @param string $html     Translated string or HTML fragment.
@@ -1429,11 +1562,67 @@ function freedomtranslate_wrap_placeholder($token, $use_notranslate_span = true)
     return ' ' . $token . ' ';
 }
 
+/**
+ * Protect raw HTML/code/media blocks (<script>, <style>, <pre>, <code>, <svg>, <iframe>)
+ * with placeholders before sending content to the translation engine.
+ *
+ * @param string $html                 HTML chunk.
+ * @param bool   $use_notranslate_span Whether to wrap placeholder in a notranslate span.
+ * @return array{0: string, 1: array<string, string>}
+ */
+function freedomtranslate_protect_raw_blocks($html, $use_notranslate_span = true) {
+    $placeholders = [];
+
+    if (preg_match_all('/<(script|style|pre|code|svg|iframe)\b[^>]*>[\s\S]*?<\/\1\s*>/i', (string) $html, $matches)) {
+        $count = 0;
+        foreach ($matches[0] as $match) {
+            $ph         = '[[FTRAW_' . $count . ']]';
+            $wrapped_ph = freedomtranslate_wrap_placeholder($ph, $use_notranslate_span);
+
+            $placeholders[$ph] = $match;
+            $pos = strpos($html, $match);
+            if ($pos !== false) {
+                $html = substr_replace($html, $wrapped_ph, $pos, strlen($match));
+            }
+            $count++;
+        }
+    }
+
+    return [$html, $placeholders];
+}
+
+/**
+ * Restore protected raw HTML/code/media blocks back into the translated chunk.
+ *
+ * @param string                $html         Translated HTML chunk.
+ * @param array<string, string> $placeholders Map of placeholder => original block.
+ * @return string Restored HTML chunk.
+ */
+function freedomtranslate_restore_raw_blocks($html, $placeholders) {
+    $html = (string) $html;
+    foreach ($placeholders as $ph => $original) {
+        $token_regex  = freedomtranslate_build_placeholder_regex($ph);
+        $span_pattern = '/\s*<span[^>]*translate="no"[^>]*>\s*' . $token_regex . '\s*<\/span>\s*/i';
+
+        if (preg_match($span_pattern, $html)) {
+            $html = preg_replace_callback($span_pattern, function() use ($original) {
+                return $original;
+            }, $html) ?? $html;
+        } else {
+            $plain_pattern = '/ ?' . $token_regex . ' ?/i';
+            $html = preg_replace_callback($plain_pattern, function() use ($original) {
+                return $original;
+            }, $html) ?? $html;
+        }
+    }
+    return $html;
+}
+
 function freedomtranslate_protect_shortcodes($html, $use_notranslate_span = true) {
     $placeholders = [];
 
-    // Skip internal placeholders (e.g. [[FTWP_0]], [PH_...]) to prevent nested double-wrapping
-    if (preg_match_all('/(?<!\[)\[\/?(?!FTWP_|FTSC_|FTSPB|FTSPA|PH_)(?:[a-zA-Z0-9_-]+)(?:\s+[^\]]+)?\](?!\])/s', $html, $matches)) {
+    // Skip internal placeholders (e.g. [[FTWP_0]], [[FTRAW_0]], [PH_...]) to prevent nested double-wrapping
+    if (preg_match_all('/(?<!\[)\[\/?(?!FTWP_|FTSC_|FTSPB|FTSPA|FTRAW_|PH_)(?:[a-zA-Z0-9_-]+)(?:\s+[^\]]+)?\](?!\])/s', $html, $matches)) {
         $count = 0;
         foreach ($matches[0] as $match) {
             $ph         = '[[FTSC_' . $count . ']]';
@@ -2195,6 +2384,8 @@ function freedomtranslate_queue_post_language_jobs($post_id, $lang, &$delay = 5,
     if (!empty($post->post_title)) {
         $t_hash = md5("post_{$post_id}_the_title_{$lang}") . '_the_title';
         if ($overwrite) {
+            delete_transient('ft_debug_err_' . $t_hash);
+            delete_transient('ft_eta_' . $t_hash);
             $wpdb->delete($table, ['hash_key' => $t_hash]);
             $wpdb->query($wpdb->prepare("DELETE FROM {$table} WHERE hash_key LIKE %s", $wpdb->esc_like($t_hash . '_chunk_') . '%'));
         }
@@ -2210,6 +2401,8 @@ function freedomtranslate_queue_post_language_jobs($post_id, $lang, &$delay = 5,
     if (!empty($post->post_content)) {
         $c_hash = md5("post_{$post_id}_the_content_{$lang}") . '_the_content';
         if ($overwrite) {
+            delete_transient('ft_debug_err_' . $c_hash);
+            delete_transient('ft_eta_' . $c_hash);
             $wpdb->delete($table, ['hash_key' => $c_hash]);
             $wpdb->query($wpdb->prepare("DELETE FROM {$table} WHERE hash_key LIKE %s", $wpdb->esc_like($c_hash . '_chunk_') . '%'));
         }
@@ -2225,6 +2418,8 @@ function freedomtranslate_queue_post_language_jobs($post_id, $lang, &$delay = 5,
     if (!empty($post->post_excerpt)) {
         $e_hash = md5("post_{$post_id}_the_excerpt_{$lang}") . '_the_excerpt';
         if ($overwrite) {
+            delete_transient('ft_debug_err_' . $e_hash);
+            delete_transient('ft_eta_' . $e_hash);
             $wpdb->delete($table, ['hash_key' => $e_hash]);
             $wpdb->query($wpdb->prepare("DELETE FROM {$table} WHERE hash_key LIKE %s", $wpdb->esc_like($e_hash . '_chunk_') . '%'));
         }
@@ -2410,8 +2605,9 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
 
         $chunk_source = $raw_chunks[$done_chunks];
 
-        list($protected_chunk, $wp_placeholders) = freedomtranslate_protect_gutenberg_blocks($chunk_source, $use_notranslate_span);
-        list($protected_chunk, $sc_placeholders) = freedomtranslate_protect_shortcodes($protected_chunk, $use_notranslate_span);
+        list($protected_chunk, $wp_placeholders)  = freedomtranslate_protect_gutenberg_blocks($chunk_source, $use_notranslate_span);
+        list($protected_chunk, $raw_placeholders) = freedomtranslate_protect_raw_blocks($protected_chunk, $use_notranslate_span);
+        list($protected_chunk, $sc_placeholders)  = freedomtranslate_protect_shortcodes($protected_chunk, $use_notranslate_span);
 
         $space_placeholders = [];
         if ($use_notranslate_span) {
@@ -2447,18 +2643,20 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
             continue;
         }
 
+        $chunk_timer_start = microtime(true);
         while ($retry_count < $max_retries) {
             $temp             = ($retry_count === 0) ? 0.1 : (($retry_count === 1) ? 0.4 : 0.7);
             $translated_chunk = freedomtranslate_do_api_translation($protected_chunk, $site_lang, $user_lang, 'html', $hash_key, $temp);
 
             if (!is_wp_error($translated_chunk)) {
-                $raw_out   = (string) $translated_chunk;
-                $clean_src = preg_replace('/\[\[FT[^\]]+\]\]|\[PH_[^\]]+\]/', '', $protected_chunk) ?? $protected_chunk;
-                $clean_out = preg_replace('/\[\[FT[^\]]+\]\]|\[PH_[^\]]+\]/', '', $raw_out) ?? $raw_out;
-                $plain_src = trim(wp_strip_all_tags($clean_src));
-                $plain_out = trim(wp_strip_all_tags($clean_out));
-                $plain_len = function_exists('mb_strlen') ? mb_strlen($plain_src, 'UTF-8') : strlen($plain_src);
-                $out_len   = function_exists('mb_strlen') ? mb_strlen($plain_out, 'UTF-8') : strlen($plain_out);
+                $raw_out          = freedomtranslate_repair_broken_llm_tags((string) $translated_chunk);
+                $translated_chunk = $raw_out;
+                $clean_src        = preg_replace('/\[\[FT[^\]]+\]\]|\[PH_[^\]]+\]/', '', $protected_chunk) ?? $protected_chunk;
+                $clean_out        = preg_replace('/\[\[FT[^\]]+\]\]|\[PH_[^\]]+\]/', '', $raw_out) ?? $raw_out;
+                $plain_src        = trim(wp_strip_all_tags($clean_src));
+                $plain_out        = trim(wp_strip_all_tags($clean_out));
+                $plain_len        = function_exists('mb_strlen') ? mb_strlen($plain_src, 'UTF-8') : strlen($plain_src);
+                $out_len          = function_exists('mb_strlen') ? mb_strlen($plain_out, 'UTF-8') : strlen($plain_out);
 
                 $has_think_leak  = (stripos($raw_out, '<|channel') !== false || stripos($raw_out, '<think') !== false);
                 $is_empty_output = ($plain_out === '');
@@ -2469,8 +2667,8 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
 
                 if ($has_think_leak || $is_empty_output || $has_rep_loop || $is_untranslated || $is_truncated) {
                     if ($has_think_leak && !$is_empty_output && !$is_truncated) {
-                        $cleaned_raw = freedomtranslate_clean_ollama_translation($raw_out);
-                        $c_out = preg_replace('/\[\[FT[^\]]+\]\]|\[PH_[^\]]+\]/', '', $cleaned_raw) ?? $cleaned_raw;
+                        $cleaned_raw = freedomtranslate_repair_broken_llm_tags(freedomtranslate_clean_ollama_translation($raw_out));
+                        $c_out       = preg_replace('/\[\[FT[^\]]+\]\]|\[PH_[^\]]+\]/', '', $cleaned_raw) ?? $cleaned_raw;
                         if (trim(wp_strip_all_tags($c_out)) !== '') {
                             $translated_chunk = $cleaned_raw;
                             break;
@@ -2532,12 +2730,8 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
             return;
         }
 
-        // Strip unclosed HTML comment openers leaked by the LLM before KSES runs,
-        // otherwise wp_kses_post() discards all remaining text until the next '-->'
-        $translated_chunk = (string) $translated_chunk;
-        if (strpos($translated_chunk, '<!--') !== false) {
-            $translated_chunk = preg_replace('/<!--(?![\s\S]*?-->)/', '', $translated_chunk) ?? $translated_chunk;
-        }
+        // Ensure malformed LLM tag prefixes and unclosed comments are repaired before KSES runs
+        $translated_chunk = freedomtranslate_repair_broken_llm_tags((string) $translated_chunk);
 
         // Sanitize LLM/API output before restoring trusted original fragments
         $translated_chunk = freedomtranslate_sanitize_translated_output($translated_chunk, $is_title_job);
@@ -2551,8 +2745,11 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
         if (!empty($sc_placeholders)) {
             $translated_chunk = freedomtranslate_restore_shortcodes($translated_chunk, $sc_placeholders);
         }
+        if (!empty($raw_placeholders)) {
+            $translated_chunk = freedomtranslate_restore_raw_blocks($translated_chunk, $raw_placeholders);
+        }
 
-        // Re-apply KSES sanitization after restoring excluded words, spaces, and shortcodes
+        // Re-apply KSES sanitization after restoring excluded words, spaces, shortcodes, and raw blocks
         $translated_chunk = freedomtranslate_sanitize_translated_output($translated_chunk, $is_title_job);
 
         // Restore trusted original Gutenberg block comments after KSES so they are preserved intact
@@ -2573,6 +2770,7 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
             return;
         }
 
+        freedomtranslate_record_chunk_timing($hash_key, microtime(true) - $chunk_timer_start);
         $done_chunks++;
         freedomtranslate_update_progress($hash_key, $post_id, $user_lang, $done_chunks, 'processing', $total_chunks);
 
@@ -2610,6 +2808,11 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
         return;
     }
 
+    // Balance any unclosed or mismatched HTML tags only once on the full reassembled document
+    if (!$is_title_job) {
+        $final_content = force_balance_tags($final_content);
+    }
+
     global $wpdb;
     $table       = $wpdb->prefix . 'freedomtranslate_cache';
     $ttl_days    = freedomtranslate_get_ttl_days($post_id);
@@ -2640,6 +2843,7 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
     }
 
     $wpdb->query($wpdb->prepare("DELETE FROM {$table} WHERE hash_key LIKE %s", $wpdb->esc_like($hash_key . '_chunk_') . '%'));
+    delete_transient('ft_eta_' . $hash_key);
     freedomtranslate_invalidate_post_object_cache($post_id, $user_lang);
 
     freedomtranslate_release_lock($job_lock_name);
@@ -3355,6 +3559,9 @@ if ($debug_data && is_array($debug_data)) {
                                     ' . esc_html($label) . '
                                 </span>
                               </div>';
+
+                    $eta_info = freedomtranslate_get_eta_info($item['hash_key'], $item['progress'], $item['total_chunks'], $item['status']);
+                    $html    .= '<div id="ft_eta_label_' . esc_attr($safe_id) . '" style="text-align: center; margin-top: 4px; font-size: 11px; color: #555;">' . esc_html($eta_info['label']) . '</div>';
 
                     $content_type = 'BODY';
                     if (strpos($item['hash_key'], '_the_title') !== false) {
@@ -5521,6 +5728,10 @@ function freedomtranslate_settings_page() {
                                     barText.textContent = label;
                                     barText.style.color = (visual_width > 50 || isSlow) ? '#fff' : '#000';
                                 }
+                                var etaLabel = document.getElementById('ft_eta_label_' + safe_id);
+                                if (etaLabel) {
+                                    etaLabel.textContent = job.eta || '';
+                                }
                                 var typeLabel = document.getElementById('ft_type_label_' + safe_id);
                                 if (typeLabel && job.type) {
                                     var badgeColor = '#46b450';
@@ -5964,6 +6175,7 @@ add_action('wp_ajax_freedomtranslate_queue_monitor_data', function() {
             $content_type = 'Static String';
         }
 
+        $eta_info = freedomtranslate_get_eta_info($job->hash_key, (int) $job->progress, (int) $job->total_chunks, $job->status);
         if (!isset($unified[$safe_id])) {
             $unified[$safe_id] = [
                 's'       => $job->status,
@@ -5972,6 +6184,7 @@ add_action('wp_ajax_freedomtranslate_queue_monitor_data', function() {
                 'type'    => $content_type,
                 'post_id' => $job->post_id,
                 'lang'    => $job->target_lang,
+                'eta'     => $eta_info['label'],
             ];
         } else {
             $unified[$safe_id]['p'] += (int) $job->progress;
@@ -6140,6 +6353,8 @@ add_action('wp_ajax_freedomtranslate_queue_cancel', function() {
     }
 
     freedomtranslate_cancel_remote_job($hash_key);
+    delete_transient('ft_debug_err_' . $hash_key);
+    delete_transient('ft_eta_' . $hash_key);
     $wpdb->query($wpdb->prepare("DELETE FROM {$table} WHERE hash_key LIKE %s", $wpdb->esc_like($hash_key . '_chunk_') . '%'));
     $wpdb->delete($table, ['hash_key' => $hash_key]);
 
