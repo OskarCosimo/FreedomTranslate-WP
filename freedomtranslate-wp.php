@@ -2,7 +2,7 @@
 /*
 Plugin Name: FreedomTranslate WP
 Description: Translate with AI or remote URL with API + custom database cache, role-based credits system, and static strings manager.
-Version: 2.5.6
+Version: 2.5.7
 Author: thefreedom
 Text Domain: freedomtranslate-wp
 Requires at least: 5.8
@@ -14,7 +14,7 @@ License URI: https://www.gnu.org/licenses/gpl-3.0.html
 defined('ABSPATH') or die('No script kiddies please!');
 
 // Plugin constants
-define('FREEDOMTRANSLATE_VERSION',                      '2.5.6');
+define('FREEDOMTRANSLATE_VERSION',                      '2.5.7');
 define('FREEDOMTRANSLATE_CACHE_GROUP',                  'freedomtranslate_cache');
 define('FREEDOMTRANSLATE_API_URL_OPTION',               'freedomtranslate_api_url');
 define('FREEDOMTRANSLATE_API_URL_DEFAULT',              'http://localhost:5000/translate');
@@ -1994,7 +1994,7 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
 
     $configured_max      = max(64, (int) get_option(FREEDOMTRANSLATE_OPENAI_MAX_TOKENS_OPTION, 4096));
     $actual_len          = function_exists('mb_strlen') ? mb_strlen($text, 'UTF-8') : strlen($text);
-    $max_tokens          = min($configured_max, max(512, (int) ceil($actual_len * 1.5) + 256));
+    $max_tokens          = min($configured_max, max(512, (int) ceil($actual_len * 0.85) + 256));
     $is_openai_reasoning = ($is_official_openai && preg_match('/^(?:o[134]|gpt-5)/i', $model_name) === 1);
 
     $base_payload = [
@@ -2123,11 +2123,21 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
             stripos($raw_content, '<|channel') !== false
         );
 
+        $reasoning_text = '';
+        if (isset($message['reasoning_content'])) {
+            $reasoning_text = (string) $message['reasoning_content'];
+        } elseif (isset($message['reasoning'])) {
+            $reasoning_text = (string) $message['reasoning'];
+        }
+
         $GLOBALS['freedomtranslate_last_api_meta'] = [
-            'tokens'   => isset($json['usage']['completion_tokens']) ? (int) $json['usage']['completion_tokens'] : 0,
-            'tok_s'    => isset($json['timings']['predicted_per_second']) ? round((float) $json['timings']['predicted_per_second'], 1) : 0.0,
-            'thinking' => $has_reasoning,
-            'fallback' => $fallback_used,
+            'tokens'        => isset($json['usage']['completion_tokens']) ? (int) $json['usage']['completion_tokens'] : 0,
+            'tok_s'         => isset($json['timings']['predicted_per_second']) ? round((float) $json['timings']['predicted_per_second'], 1) : 0.0,
+            'thinking'      => $has_reasoning,
+            'fallback'      => $fallback_used,
+            'finish_reason' => isset($json['choices'][0]['finish_reason']) ? (string) $json['choices'][0]['finish_reason'] : '',
+            'reasoning_len' => strlen($reasoning_text),
+            'raw_preview'   => substr($raw_content, 0, 1200),
         ];
 
         return freedomtranslate_clean_ollama_translation($raw_content);
@@ -2800,11 +2810,23 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
                         continue;
                     }
 
+                    $api_meta    = (isset($GLOBALS['freedomtranslate_last_api_meta']) && is_array($GLOBALS['freedomtranslate_last_api_meta'])) ? $GLOBALS['freedomtranslate_last_api_meta'] : [];
+                    $reason_info = implode(', ', $reason);
+                    if (!empty($api_meta['finish_reason']) || !empty($api_meta['tokens']) || !empty($api_meta['reasoning_len'])) {
+                        $reason_info .= sprintf(
+                            ' [finish=%s, tokens=%d, reasoning_chars=%d]',
+                            !empty($api_meta['finish_reason']) ? $api_meta['finish_reason'] : 'n/a',
+                            isset($api_meta['tokens']) ? (int) $api_meta['tokens'] : 0,
+                            isset($api_meta['reasoning_len']) ? (int) $api_meta['reasoning_len'] : 0
+                        );
+                    }
+                    $ai_diag_body = ($raw_out !== '') ? $raw_out : (isset($api_meta['raw_preview']) ? (string) $api_meta['raw_preview'] : '');
+
                     set_transient('ft_debug_err_' . $hash_key, [
                         'chunk'   => $done_chunks,
-                        'reasons' => implode(', ', $reason),
+                        'reasons' => $reason_info,
                         'src'     => $protected_chunk,
-                        'ai_raw'  => $raw_out,
+                        'ai_raw'  => $ai_diag_body,
                         'time'    => current_time('mysql'),
                     ], DAY_IN_SECONDS);
 
@@ -6240,7 +6262,8 @@ add_action('freedomtranslate_queue_watchdog', function() {
     $table = $wpdb->prefix . 'freedomtranslate_cache';
 
     $api_timeout_setting = (int) get_option('freedomtranslate_api_timeout', 120);
-    $timeout_seconds     = $api_timeout_setting > 0 ? ($api_timeout_setting + 30) : 600;
+    // Allow enough time for a slow chunk plus a retry before marking the job stalled
+    $timeout_seconds     = $api_timeout_setting > 0 ? max(300, ($api_timeout_setting * 2) + 60) : 600;
 
     $active_jobs  = $wpdb->get_results("SELECT hash_key, progress FROM {$table} WHERE status = 'processing'");
     $current_time = time();
@@ -6263,6 +6286,13 @@ add_action('freedomtranslate_queue_watchdog', function() {
                     ['status' => 'timeout'],
                     ['hash_key' => $job->hash_key]
                 );
+                set_transient('ft_debug_err_' . $job->hash_key, [
+                    'chunk'   => (int) $job->progress,
+                    'reasons' => sprintf('WATCHDOG_TIMEOUT: No chunk progress for %ds (limit: %ds)', $time_elapsed, $timeout_seconds),
+                    'src'     => 'Job stalled while processing this chunk (possible slow response, retry, or repetition loop on the AI server).',
+                    'ai_raw'  => 'Marked as timeout by watchdog. Click Resume Job to continue from this chunk.',
+                    'time'    => current_time('mysql'),
+                ], DAY_IN_SECONDS);
                 delete_transient($transient_key);
             }
         }
