@@ -449,7 +449,7 @@ function freedomtranslate_format_duration($seconds) {
  * @param string $hash_key        Job hash key.
  * @param float  $elapsed_seconds Elapsed time in seconds for the chunk.
  */
-function freedomtranslate_record_chunk_timing($hash_key, $elapsed_seconds) {
+function freedomtranslate_record_chunk_timing($hash_key, $elapsed_seconds, $meta = []) {
     $elapsed_seconds = (float) $elapsed_seconds;
     if ($hash_key === '' || $elapsed_seconds <= 0.05) {
         return;
@@ -470,11 +470,18 @@ function freedomtranslate_record_chunk_timing($hash_key, $elapsed_seconds) {
         $samples = (int) $current['samples'] + 1;
     }
 
+    $meta = is_array($meta) ? $meta : [];
+
     set_transient($key, [
-        'avg'     => $avg,
-        'last'    => $elapsed_seconds,
-        'samples' => $samples,
-        'updated' => time(),
+        'avg'      => $avg,
+        'last'     => $elapsed_seconds,
+        'samples'  => $samples,
+        'updated'  => time(),
+        'tokens'   => isset($meta['tokens']) ? (int) $meta['tokens'] : 0,
+        'tok_s'    => isset($meta['tok_s']) ? (float) $meta['tok_s'] : 0.0,
+        'thinking' => !empty($meta['thinking']),
+        'fallback' => !empty($meta['fallback']),
+        'retries'  => isset($meta['retries']) ? (int) $meta['retries'] : 0,
     ], DAY_IN_SECONDS);
 }
 
@@ -513,12 +520,28 @@ function freedomtranslate_get_eta_info($hash_key, $done_chunks, $total_chunks, $
 
     $avg_label = number_format($avg, 1, '.', '') . 's/chunk';
     if ($status === 'processing' || $status === 'pending' || $status === 'paused' || $status === 'timeout') {
-        $label = sprintf(
-            '~%s • ETA: ~%s • Total: ~%s',
-            $avg_label,
-            freedomtranslate_format_duration($eta_sec),
-            freedomtranslate_format_duration($total_sec)
-        );
+        $parts = [
+            '~' . $avg_label,
+            'ETA: ~' . freedomtranslate_format_duration($eta_sec),
+            'Total: ~' . freedomtranslate_format_duration($total_sec),
+        ];
+        if (!empty($data['tokens'])) {
+            $tok_part = (int) $data['tokens'] . ' tok';
+            if (!empty($data['tok_s'])) {
+                $tok_part .= ' (' . number_format((float) $data['tok_s'], 1, '.', '') . ' t/s)';
+            }
+            $parts[] = $tok_part;
+        }
+        if (!empty($data['retries'])) {
+            $parts[] = 'retries: ' . (int) $data['retries'];
+        }
+        if (!empty($data['thinking'])) {
+            $parts[] = 'THINKING!';
+        }
+        if (!empty($data['fallback'])) {
+            $parts[] = 'FALLBACK';
+        }
+        $label = implode(' • ', $parts);
     } else {
         $label = '';
     }
@@ -1964,6 +1987,15 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
         }
     }
 
+    $thinking_only_payload = $base_payload;
+    if (!$is_official_openai && $disable_think) {
+        // Send both top-level enable_thinking (mlx_vlm.server) and chat_template_kwargs (mlx_lm/vLLM)
+        $thinking_only_payload['enable_thinking']      = false;
+        $thinking_only_payload['chat_template_kwargs'] = ['enable_thinking' => false];
+        $payload['enable_thinking']                    = false;
+        $payload['chat_template_kwargs']               = ['enable_thinking' => false];
+    }
+
     if (!$is_official_openai) {
         $rep_penalty = get_option(FREEDOMTRANSLATE_OPENAI_REP_PENALTY_OPTION, '');
         if ($rep_penalty !== '' && is_numeric($rep_penalty) && (float) $rep_penalty > 0) {
@@ -1974,10 +2006,6 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
         if ($rep_ctx !== '' && is_numeric($rep_ctx) && (int) $rep_ctx > 0) {
             $payload['repetition_context_size'] = (int) $rep_ctx;
         }
-
-        if ($disable_think) {
-            $payload['chat_template_kwargs'] = ['enable_thinking' => false];
-        }
     }
 
     $headers = ['Content-Type' => 'application/json'];
@@ -1985,7 +2013,8 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
         $headers['Authorization'] = 'Bearer ' . $api_key;
     }
 
-    $response = wp_remote_post($api_url, [
+    $fallback_used = false;
+    $response      = wp_remote_post($api_url, [
         'headers' => $headers,
         'body'    => wp_json_encode($payload),
         'timeout' => $timeout,
@@ -1998,8 +2027,27 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
     $status_code = (int) wp_remote_retrieve_response_code($response);
     $json        = json_decode(wp_remote_retrieve_body($response), true);
 
-    if (in_array($status_code, [400, 422], true) && $payload !== $base_payload) {
-        $response = wp_remote_post($api_url, [
+    // First fallback: drop optional penalties/stop while preserving thinking-disable flags
+    if (in_array($status_code, [400, 422], true) && $payload !== $thinking_only_payload) {
+        $fallback_used = true;
+        $response      = wp_remote_post($api_url, [
+            'headers' => $headers,
+            'body'    => wp_json_encode($thinking_only_payload),
+            'timeout' => $timeout,
+        ]);
+
+        if (is_wp_error($response)) {
+            return $response;
+        }
+
+        $status_code = (int) wp_remote_retrieve_response_code($response);
+        $json        = json_decode(wp_remote_retrieve_body($response), true);
+    }
+
+    // Second fallback: bare OpenAI-compatible payload only if thinking flags themselves are rejected
+    if (in_array($status_code, [400, 422], true) && $thinking_only_payload !== $base_payload) {
+        $fallback_used = true;
+        $response      = wp_remote_post($api_url, [
             'headers' => $headers,
             'body'    => wp_json_encode($base_payload),
             'timeout' => $timeout,
@@ -2019,7 +2067,23 @@ function freedomtranslate_translate_openai($text, $source, $target, $format = 't
     }
 
     if (isset($json['choices'][0]['message']['content'])) {
-        return freedomtranslate_clean_ollama_translation($json['choices'][0]['message']['content']);
+        $message       = $json['choices'][0]['message'];
+        $raw_content   = (string) $message['content'];
+        $has_reasoning = (
+            (isset($message['reasoning_content']) && trim((string) $message['reasoning_content']) !== '') ||
+            (isset($message['reasoning']) && trim((string) $message['reasoning']) !== '') ||
+            stripos($raw_content, '<think') !== false ||
+            stripos($raw_content, '<|channel') !== false
+        );
+
+        $GLOBALS['freedomtranslate_last_api_meta'] = [
+            'tokens'   => isset($json['usage']['completion_tokens']) ? (int) $json['usage']['completion_tokens'] : 0,
+            'tok_s'    => isset($json['timings']['predicted_per_second']) ? round((float) $json['timings']['predicted_per_second'], 1) : 0.0,
+            'thinking' => $has_reasoning,
+            'fallback' => $fallback_used,
+        ];
+
+        return freedomtranslate_clean_ollama_translation($raw_content);
     }
 
     return new WP_Error('apierror', 'Missing content from OpenAI-compatible API');
@@ -2645,8 +2709,9 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
 
         $chunk_timer_start = microtime(true);
         while ($retry_count < $max_retries) {
-            $temp             = ($retry_count === 0) ? 0.1 : (($retry_count === 1) ? 0.4 : 0.7);
-            $translated_chunk = freedomtranslate_do_api_translation($protected_chunk, $site_lang, $user_lang, 'html', $hash_key, $temp);
+            $temp                                      = ($retry_count === 0) ? 0.1 : (($retry_count === 1) ? 0.4 : 0.7);
+            $GLOBALS['freedomtranslate_last_api_meta'] = [];
+            $translated_chunk                          = freedomtranslate_do_api_translation($protected_chunk, $site_lang, $user_lang, 'html', $hash_key, $temp);
 
             if (!is_wp_error($translated_chunk)) {
                 $raw_out          = freedomtranslate_repair_broken_llm_tags((string) $translated_chunk);
@@ -2770,7 +2835,9 @@ function freedomtranslate_async_worker($hash_key, $site_lang, $user_lang, $post_
             return;
         }
 
-        freedomtranslate_record_chunk_timing($hash_key, microtime(true) - $chunk_timer_start);
+        $chunk_meta            = (isset($GLOBALS['freedomtranslate_last_api_meta']) && is_array($GLOBALS['freedomtranslate_last_api_meta'])) ? $GLOBALS['freedomtranslate_last_api_meta'] : [];
+        $chunk_meta['retries'] = $retry_count;
+        freedomtranslate_record_chunk_timing($hash_key, microtime(true) - $chunk_timer_start, $chunk_meta);
         $done_chunks++;
         freedomtranslate_update_progress($hash_key, $post_id, $user_lang, $done_chunks, 'processing', $total_chunks);
 
